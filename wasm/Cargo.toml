@@ -1,0 +1,19 @@
+# Harambee process modules — one Cargo workspace, one artifact ABI.
+#
+# Every crate here compiles to a wasm32 artifact the node's module loader
+# resolves by content hash (SDD §19 I-PKG-2). The source language inside
+# this workspace is Rust; sibling directories (hello-as, hello-go) prove the
+# same ABI from other toolchains.
+[workspace]
+resolver = "2"
+members = ["abi", "vault", "hns", "gateway", "db", "hello-rust"]
+
+# Release == the shipped wasm build: no unwind (a panic is a deterministic
+# trap the host surfaces as a failed execution), size-optimized,
+# single codegen unit for reproducible bytes.
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

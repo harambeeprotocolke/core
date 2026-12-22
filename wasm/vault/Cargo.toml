@@ -1,0 +1,13 @@
+[package]
+name = "harambee-vault"
+version = "0.1.0"
+edition = "2021"
+description = "Harambee vault process: chain-fact escrow over the single HB ledger (wasm32 ABI v1)"
+license = "MPL-2.0"
+
+# cdylib: the wasm artifact the host instantiates; rlib: native cargo test.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+harambee-abi = { path = "../abi" }

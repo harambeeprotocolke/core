@@ -1,0 +1,15 @@
+[package]
+name = "harambee-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "The phone read gateway registry as a wasm32 ABI v1 artifact (uptime, usage, pro-rata rewards)"
+license = "MPL-2.0"
+
+# cdylib: the wasm artifact the host instantiates; rlib: native cargo test.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+harambee-abi = { path = "../abi" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

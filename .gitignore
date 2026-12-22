@@ -1,0 +1,24 @@
+# Build output
+build/
+*.exe
+*.test
+*.out
+*.prof
+
+# Built binaries
+hb-cli
+hb-stress
+stress/stress
+
+# WASM build output
+wasm/target/
+wasm/*/target/
+wasm/node_modules/
+wasm/*/node_modules/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo

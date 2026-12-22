@@ -1,0 +1,14 @@
+{
+  "name": "harambee-hello-as",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Harambee hello process (AssemblyScript) — ABI v1 conformance template",
+  "type": "module",
+  "scripts": {
+    "build": "asc assembly/index.ts --outFile build/hello_as.wasm --optimize --use abort=assembly/index/hbAbort",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "assemblyscript": "^0.28.2"
+  }
+}

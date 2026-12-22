@@ -1,0 +1,15 @@
+[package]
+name = "harambee-hns"
+version = "0.1.0"
+edition = "2021"
+description = "Harambee Name System: the name registry as a wasm32 ABI v1 artifact (pure registry, node-level pricing lives at the node)"
+license = "MPL-2.0"
+
+# cdylib: the wasm artifact the host instantiates; rlib: native cargo test.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+harambee-abi = { path = "../abi" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
