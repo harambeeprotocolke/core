@@ -7,8 +7,6 @@ build/
 
 # Built binaries
 hb-cli
-hb-stress
-stress/stress
 
 # WASM build output
 wasm/target/

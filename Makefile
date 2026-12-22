@@ -1,4 +1,4 @@
-.PHONY: build vet test stress fmt tidy clean
+.PHONY: build vet test fmt tidy clean
 
 build:
 	go build ./...
@@ -9,9 +9,6 @@ vet:
 test:
 	go test ./... -count=1
 
-stress:
-	cd stress && go build -o ../hb-stress .
-
 fmt:
 	gofmt -l -w .
 
@@ -19,4 +16,4 @@ tidy:
 	go mod tidy
 
 clean:
-	rm -rf build hb-stress
+	rm -rf build

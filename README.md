@@ -21,13 +21,7 @@ go vet ./...
 go test ./...
 ```
 
-The core packages ship without unit tests. Integration and stress tests live in
-[`stress/`](stress/), a separate Go module:
-
-```bash
-cd stress
-go build .
-```
+The core packages ship without unit tests.
 
 ## Layout
 
@@ -55,7 +49,6 @@ go build .
 | `wasmvm/` | Embedded WASM modules and runtime |
 | `wasm/` | Sources for the embedded WASM modules |
 | `docs/` | Invariants and genesis sync design notes |
-| `stress/` | Stress and integration harness (separate module) |
 
 ## License
 
