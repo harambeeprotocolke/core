@@ -723,6 +723,31 @@ func (p *Process) Clone() *Process {
 	return &cp
 }
 
+// MotherEndpoint is one read-routing target returned when a non-mother node
+// refuses a process read. NodeID is the stable mother identity; URL is a
+// dialable endpoint when known. Primary is true for the process's designated
+// primary mother (the first target clients should try).
+type MotherEndpoint struct {
+	NodeID  string `json:"node_id"`
+	URL     string `json:"url,omitempty"`
+	Primary bool   `json:"primary,omitempty"`
+}
+
+// ReadRoute is the machine-readable routing detail attached to a
+// 421 not_mother read refusal and to NotMotherError. It names the process's
+// actual mothers (primary first) so the client can retarget its read directly
+// without any server-side forwarding.
+type ReadRoute struct {
+	ProcessID  string           `json:"process"`
+	NodeID     string           `json:"node_id,omitempty"`
+	Primary    string           `json:"primary,omitempty"`
+	PrimaryID  string           `json:"primary_id,omitempty"`
+	PrimaryURL string           `json:"primary_url,omitempty"`
+	Mothers    []MotherEndpoint `json:"mothers,omitempty"`
+	SelfID     string           `json:"self,omitempty"`
+	SelfURL    string           `json:"self_url,omitempty"`
+}
+
 // the routes, processes, and content-addressed assets that make up an app.
 // The manifest is a chain fact — a message to the app registry process — and
 // the registry keeps the current version under the app's name, so a redeploy
@@ -1521,6 +1546,19 @@ type ChunkManifest struct {
 	Chunks     []AppChunk `json:"chunks"`     // ordered by index
 	FinalHash  hash.H256  `json:"final_hash"` // SHA256 of reassembled binary
 }
+
+// Read-epoch constants for parallel reads (MVP).
+//
+// ReadEpochSlots is the slot count of one read epoch. At the boundary
+// (slot % ReadEpochSlots == 0) the primary mother opens a new epoch,
+// splits the read allowance among mothers, and at the close debits the
+// process wallet once for all reads served in the epoch.
+const (
+	ReadEpochSlots        uint64 = 100
+	ReadEpochGraceSlots   uint64 = 10
+	ReadRefillCapMultiple uint64 = 2
+	ReadEpochBudgetCap    uint64 = 0 // 0 = no cap (reserve all spendable balance above floor)
+)
 
 // Now returns the current Unix timestamp in seconds.
 func Now() int64 {

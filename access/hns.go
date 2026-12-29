@@ -42,20 +42,12 @@ func (a *API) handleHNS(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveName resolves a name to its current alias and serves it. Read-serving
-// policy (SDD §21.6): reads are ALWAYS served through phone read gateways
-// while a healthy one is registered — node mothers are only the fallback
-// when there are no phones (or no phone could serve). After the gateway
-// attempt: checks the local name cache first (populated by mother-notify),
-// then falls back to the HNS backend for non-mother nodes.
+// policy: reads are served ONLY by the process's mothers, locally. A
+// non-mother never proxies or forwards a read — it refuses immediately with
+// 421 not_mother carrying the mother route (IDs + URLs) so the client retargets
+// directly. The local name cache (populated by mother-notify) and the mesh
+// process dictionary are used only to locate a process this node mothers.
 func (a *API) serveName(w http.ResponseWriter, r *http.Request, name, rest string) {
-	// Phones-first: try a registered, heartbeat-fresh phone gateway before
-	// any node-mother routing. serveThroughGateway writes NOTHING and
-	// returns false when no healthy gateway could serve, so the node
-	// paths below remain the fallback ("unless there are no phones —
-	// then the nodes serve reads").
-	if a.serveThroughGateway(w, r, name, rest) {
-		return
-	}
 	if a.lookupName != nil {
 		// Chain/registry state is AUTHORITATIVE: if the cached entry points at
 		// a process the HNS record (or the registry dictionary) has already
@@ -66,33 +58,24 @@ func (a *API) serveName(w http.ResponseWriter, r *http.Request, name, rest strin
 			for _, m := range cachedMothers {
 				// Match ANY self-identity form: process.Mothers may hold the
 				// wallet key OR the gossip nodeID depending on who wrote the
-				// record (deployToNode writes the status nodeID; standalone
-				// hubs write SHA256(pubkey)). Comparing only selfNodeID here
-				// caused self-redirect loops when the forms differed.
+				// record. Comparing only selfNodeID here caused self-redirect
+				// loops when the forms differed.
 				if a.isSelfID(m) {
 					isMother = true
 					break
 				}
 			}
 			if !isMother {
-				if len(cachedMothers) > 0 {
-					target := a.resolveMotherURL(cachedMothers[0])
-					if target != "" && !a.isSelfID(cachedMothers[0]) {
-						http.Redirect(w, r, target+"/hb/"+name+"/"+rest, http.StatusFound)
-						return
-					}
-				}
-				// No OTHER resolvable mother — serve locally rather than
-				// loop-redirect to ourselves (we synced the chain, so we
-				// usually hold the process).
-				if p, ok := a.backend.GetProcess(cachedPID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
-					a.serveAppProcess(w, r, cachedPID, rest)
+				if route, bad := a.readMisdirectedRoute(cachedPID); bad {
+					writeReadNotMother(w, route, fmt.Sprintf("process %q is served by its mothers, not this node", cachedPID))
 					return
 				}
-				a.serveProcessPath(w, r, cachedPID, rest)
-				return
+				if a.rejectNonMotherReadMothers(w, cachedPID, cachedMothers) {
+					return
+				}
 			}
-			// We ARE a mother — serve directly.
+			// We ARE a mother (or the cache carries no route at all) — serve
+			// through the mother-gated process paths below.
 			if p, ok := a.backend.GetProcess(cachedPID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
 				a.serveAppProcess(w, r, cachedPID, rest)
 				return
@@ -102,11 +85,9 @@ func (a *API) serveName(w http.ResponseWriter, r *http.Request, name, rest strin
 		}
 	}
 
-	// Registry-dictionary fallback (P1.1/9.13): a node that is NOT a holder
-	// learns the name from the mesh process dictionary and transparently
-	// proxies to a holder. Mesh URLs are node-dialable, not browser-safe, so
-	// a 302 would strand the client — this is what turns the non-holder 404
-	// into a served page.
+	// Registry-dictionary lookup (P1.1/9.13): locate the process id and its
+	// holder/mother set. A node this process does not mother refuses with 421;
+	// it never proxies to a holder.
 	//
 	// The chain's HNS record is AUTHORITATIVE when present: resolve ITS
 	// process, not just any dictionary entry that happens to carry the name.
@@ -141,18 +122,14 @@ func (a *API) serveName(w http.ResponseWriter, r *http.Request, name, rest strin
 			a.serveProcessPath(w, r, pid, rest)
 			return
 		}
-		for _, m := range holders {
-			if a.isSelfID(m) {
-				continue
-			}
-			u := a.resolveMotherURL(m)
-			if u == "" {
-				continue
-			}
-			a.transparentProxy(w, r, u+"/hb/"+name+"/"+rest)
+		if route, bad := a.readMisdirectedRoute(pid); bad {
+			writeReadNotMother(w, route, fmt.Sprintf("process %q is served by its mothers, not this node", pid))
 			return
 		}
-		http.Error(w, "no dialable holder for "+name, http.StatusServiceUnavailable)
+		if a.rejectNonMotherReadMothers(w, pid, holders) {
+			return
+		}
+		http.Error(w, "no mother for "+name+" on this node", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -187,11 +164,23 @@ func (a *API) serveName(w http.ResponseWriter, r *http.Request, name, rest strin
 			return
 		}
 		if !a.isMotherForProcess(rec, processID) {
-			a.redirectToReachableHolder(w, r, rec, name, rest, processID)
-			return
-		}
-		if !a.IsReachable() {
-			a.serveThroughReachableHolder(w, r, processID, rest)
+			if route, bad := a.readMisdirectedRoute(processID); bad {
+				writeReadNotMother(w, route, fmt.Sprintf("process %q is served by its mothers, not this node", processID))
+				return
+			}
+			motherIDs := make([]string, 0, len(rec.Nodes))
+			for _, n := range rec.Nodes {
+				if n.ID != "" {
+					motherIDs = append(motherIDs, n.ID)
+				}
+			}
+			if p, ok := a.backend.GetProcess(processID); ok && len(p.Mothers) > 0 {
+				motherIDs = p.Mothers
+			}
+			if a.rejectNonMotherReadMothers(w, processID, motherIDs) {
+				return
+			}
+			http.Error(w, "no mother for "+name+" on this node", http.StatusServiceUnavailable)
 			return
 		}
 		if p, ok := a.backend.GetProcess(processID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
@@ -316,6 +305,9 @@ func (a *API) serveProcessPath(w http.ResponseWriter, r *http.Request, processID
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.rejectNonMotherRead(w, processID) {
+		return
+	}
 	var segs []string
 	if rest != "" {
 		segs = strings.Split(rest, "/")
@@ -325,11 +317,7 @@ func (a *API) serveProcessPath(w http.ResponseWriter, r *http.Request, processID
 	}
 	rd, format, err := a.walkPipeline(processID, segs)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isNotFound(err) {
-			status = http.StatusNotFound
-		}
-		http.Error(w, err.Error(), status)
+		a.writeReadPipelineError(w, err)
 		return
 	}
 	a.renderURLRead(w, rd, format)
@@ -341,6 +329,9 @@ func (a *API) serveAppProcess(w http.ResponseWriter, r *http.Request, processID,
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.rejectNonMotherRead(w, processID) {
+		return
+	}
 
 	urlPath := strings.TrimPrefix(rest, "/")
 	if urlPath == "" {
@@ -349,6 +340,9 @@ func (a *API) serveAppProcess(w http.ResponseWriter, r *http.Request, processID,
 
 	out, _, _, _, err := a.backend.ReadProcess(processID, "get-manifest", nil)
 	if err != nil {
+		if a.writeReadMisdirected(w, err) {
+			return
+		}
 		http.Error(w, "no manifest deployed", http.StatusNotFound)
 		return
 	}
@@ -391,13 +385,12 @@ func (a *API) serveAppProcess(w http.ResponseWriter, r *http.Request, processID,
 		if len(segs) == 0 {
 			segs = []string{"now"}
 		}
+		if a.rejectNonMotherRead(w, processID) {
+			return
+		}
 		rd, format, err := a.walkPipeline(processID, segs)
 		if err != nil {
-			status := http.StatusBadRequest
-			if isNotFound(err) {
-				status = http.StatusNotFound
-			}
-			http.Error(w, err.Error(), status)
+			a.writeReadPipelineError(w, err)
 			return
 		}
 		a.renderURLRead(w, rd, format)
@@ -412,6 +405,9 @@ func (a *API) serveAppProcess(w http.ResponseWriter, r *http.Request, processID,
 
 	refOut, _, _, _, err := a.backend.ReadProcess(processID, "get-asset-ref", []string{assetPath})
 	if err != nil {
+		if a.writeReadMisdirected(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
@@ -530,161 +526,6 @@ func (a *API) isMotherForProcess(rec *types.NameRecord, processID string) bool {
 	return false
 }
 
-// resolveReachableMotherURL resolves a mother node ID to its best EXTERNALLY
-// reachable URL, skipping non-public mothers.
-func (a *API) resolveReachableMotherURL(motherID string) string {
-	if u := a.resolveReachableURL(motherID); u != "" {
-		return u
-	}
-	return a.resolveMotherURL(motherID)
-}
-
-// redirectToReachableHolder redirects the browser to a mother that can serve
-// this request AND is externally reachable.
-func (a *API) redirectToReachableHolder(w http.ResponseWriter, r *http.Request, rec *types.NameRecord, name, rest, processID string) {
-	var motherIDs []string
-	if p, ok := a.backend.GetProcess(processID); ok {
-		motherIDs = p.Mothers
-	}
-	if len(motherIDs) == 0 {
-		if len(rec.Nodes) > 0 {
-			for _, n := range rec.Nodes {
-				if n.ID != "" {
-					motherIDs = append(motherIDs, n.ID)
-				}
-			}
-		}
-	}
-	for _, id := range motherIDs {
-		// NEVER redirect to ourselves — that just loops back to this same
-		// handler (the 302-loop bug). We only reach here when we are NOT a
-		// serving mother, so skip every self-identity form.
-		if a.isSelfID(id) {
-			continue
-		}
-		u := a.resolveReachableURL(id)
-		if u != "" {
-			target := redirectURL(u, name, rest)
-			http.Redirect(w, r, target, http.StatusFound)
-			return
-		}
-	}
-	// No externally-resolvable mother found. Last resort: SERVE directly.
-	// This node synced the chain, so it likely holds the process state —
-	// serving is always better than redirecting (redirecting to our own
-	// reachable base loops back to this same handler: the 302-loop bug).
-	if p, ok := a.backend.GetProcess(processID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
-		a.serveAppProcess(w, r, processID, rest)
-		return
-	}
-	a.serveProcessPath(w, r, processID, rest)
-}
-
-// serveThroughReachableHolder serves an app/process that this node holds but
-// is not externally reachable for, by proxying through a reachable holder.
-func (a *API) serveThroughReachableHolder(w http.ResponseWriter, r *http.Request, processID, rest string) {
-	if p, ok := a.backend.GetProcess(processID); ok && len(p.Mothers) > 0 {
-		for _, id := range p.Mothers {
-			if id == a.selfNodeID {
-				continue
-			}
-			u := a.resolveReachableURL(id)
-			if u == "" {
-				continue
-			}
-			upstream := u + "/hb/" + nameFromRequest(r) + "/" + rest
-			a.transparentProxy(w, r, upstream)
-			return
-		}
-	}
-	if a.IsReachable() {
-		if p, ok := a.backend.GetProcess(processID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
-			a.serveAppProcess(w, r, processID, rest)
-			return
-		}
-		a.serveProcessPath(w, r, processID, rest)
-		return
-	}
-	// No reachable holder — try a registered gateway as fallback.
-	if gwURL := a.resolveGatewayURL(nameFromRequest(r)); gwURL != "" {
-		upstream := gwURL + "/hb/" + nameFromRequest(r) + "/" + rest
-		a.transparentProxy(w, r, upstream)
-		return
-	}
-	// Last resort: serve locally. This node holds the process state (it
-	// synced the chain), and serving is always better than a 503 — the
-	// request already proved no other reachable holder exists.
-	if p, ok := a.backend.GetProcess(processID); ok && p.ModuleFormat == types.ModuleFormatAppProcess {
-		a.serveAppProcess(w, r, processID, rest)
-		return
-	}
-	a.serveProcessPath(w, r, processID, rest)
-}
-
-// redirectURL builds the redirect target for a name on a reachable base URL.
-func redirectURL(base, name, rest string) string {
-	if !strings.HasSuffix(base, "/") {
-		base += "/"
-	}
-	path := "/hb/" + name
-	if rest != "" {
-		path += "/" + rest
-	}
-	return base + strings.TrimPrefix(path, "/")
-}
-
-// nameFromRequest returns the name segment from a /hb/<name>/... request.
-func nameFromRequest(r *http.Request) string {
-	rest := strings.TrimPrefix(r.URL.Path, "/hb/")
-	name, _, _ := strings.Cut(rest, "/")
-	return name
-}
-
-// transparentProxy proxies the request to upstream and copies the response
-// back to the client.
-func (a *API) transparentProxy(w http.ResponseWriter, r *http.Request, upstream string) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	// Mesh TLS is self-signed by design (ephemeral certs): the proxy must dial
-	// with the mesh client (insecure-skip-verify), not a verifying default.
-	client := network.NewNetClient()
-	client.Timeout = 10 * time.Second
-	resp, err := client.Get(upstream)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.Header().Set("X-Forwarded-Host", r.Host)
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-}
-
-// redirectToMother sends a 302 redirect to a mother node that can serve this
-// request.
-func (a *API) redirectToMother(w http.ResponseWriter, r *http.Request, rec *types.NameRecord, name, rest string) {
-	for _, n := range rec.Nodes {
-		if n.ID == "" {
-			continue
-		}
-		target := a.resolveReachableMotherURL(n.ID)
-		if target == "" {
-			continue
-		}
-		targetURL := target + "/hb/" + name + "/" + rest
-		http.Redirect(w, r, targetURL, http.StatusFound)
-		return
-	}
-	http.Error(w, "no reachable mothers available for "+name, http.StatusServiceUnavailable)
-}
-
 // nameCacheStale reports whether the local mother-notify name cache points at
 // a process that the chain (HNS record) or the registry dictionary has
 // superseded — the redeploy case: the old process still exists, but the name
@@ -719,189 +560,4 @@ func (a *API) nameRecord(name string) (*types.NameRecord, bool) {
 		return nil, false
 	}
 	return &rec, true
-}
-
-// ── Phone read-gateway routing (SDD §21.6: phones serve reads) ───────────
-
-const (
-	// gatewayHeartbeatTTL is how long after a gateway's last heartbeat the
-	// mesh still considers it healthy. Phone gateways heartbeat every 30s
-	// (mobile.gatewayLoop), so this tolerates 3 missed beats — battery
-	// saver, brief radio gaps — before reads fall back to node mothers
-	// ("unless there are no phones — then the nodes serve").
-	gatewayHeartbeatTTL = 90 * time.Second
-	// gatewayHopHeader marks a request that is ALREADY being served through
-	// a phone gateway. A node that receives it must NOT proxy again — it
-	// serves from its own state / mothers. This breaks proxy loops when a
-	// full node is itself registered as a gateway (A→B→A would otherwise
-	// never terminate).
-	gatewayHopHeader = "X-Harambee-Gateway-Hop"
-	// servedByGatewayHeader marks responses that WERE served through a
-	// phone read gateway (observability: makes the phones-first policy
-	// verifiable from the client side).
-	servedByGatewayHeader = "X-Harambee-Read-Source"
-)
-
-// activeGatewayURLs returns candidate phone gateway URLs for read serving,
-// freshest heartbeat first. The gateway process (`gw:` records — written by
-// /api/v1/gateway/register, heartbeat every 30s from phones) is the source
-// of truth; the hns process's legacy `g:` records (register_gateway action)
-// are appended as a secondary source so old registrations still route.
-// Unifying these two registries matters: before this, phones registered via
-// the gateway API were invisible to routing, which only read hns `g:` keys.
-func (a *API) activeGatewayURLs() []string {
-	now := time.Now().Unix()
-	type candidate struct {
-		url  string
-		beat int64
-	}
-	var cands []candidate
-	seen := map[string]bool{}
-	add := func(url string, beat int64) {
-		url = strings.TrimSpace(url)
-		if url == "" {
-			return
-		}
-		if !strings.Contains(url, "://") {
-			url = "https://" + url
-		}
-		url = strings.TrimRight(url, "/")
-		key := strings.ToLower(url)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		cands = append(cands, candidate{url: url, beat: beat})
-	}
-
-	// Primary: the gateway process registry (heartbeated, Active-flagged).
-	if st, ok := a.backend.State("gateway"); ok {
-		for k, raw := range st {
-			if !strings.HasPrefix(k, "gw:") || k == "gw:pool" ||
-				strings.Contains(k, ":usage:") || strings.Contains(k, ":rewards:") {
-				continue
-			}
-			var rec GatewayRecord
-			if err := json.Unmarshal(raw, &rec); err != nil {
-				continue
-			}
-			// Healthy = registered active AND heartbeat fresh. A gateway
-			// that stopped heartbeating is, for routing purposes, gone:
-			// its reads fall back to node mothers.
-			if !rec.Active || rec.LastHeartbeat <= 0 ||
-				now-rec.LastHeartbeat > int64(gatewayHeartbeatTTL/time.Second) {
-				continue
-			}
-			add(rec.URL, rec.LastHeartbeat)
-		}
-	}
-
-	// Secondary: legacy hns `g:` records (URL-only, rental expiry). No
-	// heartbeat info — they rank below any heartbeated phone.
-	if st, ok := a.backend.State(hnsRegistryProcess); ok {
-		for k, raw := range st {
-			if !strings.HasPrefix(k, "g:") {
-				continue
-			}
-			var rec types.NameRecord
-			if err := json.Unmarshal(raw, &rec); err != nil {
-				continue
-			}
-			if rec.ExpiresAt <= now {
-				continue
-			}
-			add(rec.Name, 0)
-		}
-	}
-
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].beat > cands[j].beat })
-	urls := make([]string, len(cands))
-	for i, c := range cands {
-		urls[i] = c.url
-	}
-	return urls
-}
-
-// serveThroughGateway serves a read through a registered phone gateway and
-// reports whether it did. It writes NOTHING to the client when it returns
-// false, so callers fall through to node-mother serving. Phones-first is
-// the read policy; this is its single entry point (every /hb/<name> read
-// funnels through serveName).
-func (a *API) serveThroughGateway(w http.ResponseWriter, r *http.Request, name, rest string) bool {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		return false
-	}
-	// Loop guard: this request is ALREADY being served through a gateway —
-	// we were chosen as the phone; serve via node paths, never re-proxy.
-	if r.Header.Get(gatewayHopHeader) != "" {
-		return false
-	}
-	for _, gw := range a.activeGatewayURLs() {
-		if a.proxyViaGateway(w, r, gw, name, rest) {
-			return true
-		}
-	}
-	return false
-}
-
-// proxyViaGateway proxies one read to a phone gateway. Returns true only if
-// the gateway actually served the read (2xx/3xx) and the response was
-// written. Transport errors and 4xx/5xx leave the client untouched so the
-// next candidate — or the node fallback — can serve.
-func (a *API) proxyViaGateway(w http.ResponseWriter, r *http.Request, gwBase, name, rest string) bool {
-	// Mesh dial through the centralized client: dev skips (self-signed),
-	// production verifies.
-	client := network.NewNetClient()
-	client.Timeout = 5 * time.Second
-	upstream := gwBase + "/hb/" + name + "/"
-	if rest != "" {
-		upstream += strings.TrimPrefix(rest, "/")
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream, nil)
-	if err != nil {
-		return false
-	}
-	// Mark the hop so a full node acting as a gateway never re-proxies.
-	req.Header.Set(gatewayHopHeader, "1")
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		// The phone could not serve this read (unknown name, upstream
-		// failure) — treat as "gateway unavailable" and fall through.
-		return false
-	}
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.Header().Set(servedByGatewayHeader, "gateway")
-	w.Header().Set("X-Harambee-Gateway", gwBase)
-	w.Header().Set("X-Forwarded-Host", r.Host)
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-	return true
-}
-
-// resolveGatewayURL returns the first registered phone gateway that responds
-// to a HEAD probe on /hb/<name>/, candidates ordered freshest heartbeat
-// first (gateway process registry, then legacy hns `g:` records). Used as
-// the proxy fallback when this node holds a name but no node mother is
-// reachable (serveThroughReachableHolder).
-func (a *API) resolveGatewayURL(name string) string {
-	for _, gw := range a.activeGatewayURLs() {
-		client := network.NewNetClient()
-		client.Timeout = 3 * time.Second
-		resp, err := client.Head(gw + "/hb/" + name + "/")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode < 500 {
-				return gw
-			}
-		}
-	}
-	return ""
 }

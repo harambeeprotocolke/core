@@ -189,6 +189,15 @@ func (m *readMeter) Duplicates() uint64 {
 	return m.duplicates
 }
 
+// HasReceipt reports whether this node already served this response receipt.
+// A retry/replay of the same read must not be reserved or billed again.
+func (m *readMeter) HasReceipt(receipt hash.H256) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, dup := m.receipts[receipt]
+	return dup
+}
+
 // FoldEpoch hands the epoch's aggregate to fold EXACTLY once, as one bill per
 // process (I2: no per-read settlement). fold returns false to leave the epoch
 // open (e.g. settlement unavailable), which makes the call idempotent.

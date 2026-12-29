@@ -6,15 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/harambeeprotocolke/core/crypto/hash"
-	"github.com/harambeeprotocolke/core/network"
 	"github.com/harambeeprotocolke/core/scp"
 	"github.com/harambeeprotocolke/core/state/smt"
 	"github.com/harambeeprotocolke/core/types"
@@ -25,8 +22,10 @@ import (
 // writable by URL (GET reads committed state, POST submits a signed write).
 // It must be registered LAST — after Register — so Go 1.22+ mux precedence
 // keeps the more-specific literal routes (/api/*, /hb/*, /apps/*) ahead of
-// this catch-all. It also covers nodeID-routed URLs (/<nodeID>/<rest>),
-// which proxy to the target node in O(1) when the nodeID is not us.
+// this catch-all. It also covers nodeID-routed URLs (/<nodeID>/<rest>):
+// there is NO server-side forwarding — a non-mother rejects reads with
+// 421 not_mother (mother route) and writes with 421 not_primary so the
+// client retargets its nodeID directly.
 func (a *API) RegisterURLPipeline(register func(pattern string, h func(w http.ResponseWriter, r *http.Request))) {
 	register("/{target}", a.handleURL)
 	register("/{target}/{rest...}", a.handleURL)
@@ -119,46 +118,16 @@ func (a *API) handleURL(w http.ResponseWriter, r *http.Request) {
 //	GET /<nodeID>/<processID>~process@1.0/compute/<fn>
 //	GET /<nodeID>/<processID>~process@1.0/now
 //
-// The first path segment is the 32-byte nodeID. If it matches this node,
-// we serve locally. If not, we proxy to the correct node in O(1).
+// The first path segment is the 32-byte nodeID. There is NO server-side
+// forwarding: a non-mother rejects reads (421 not_mother with the process's
+// mother route) and writes (421 not_primary) so the client retargets its
+// nodeID directly. A mother serves locally.
 func (a *API) handleNodeURL(w http.ResponseWriter, r *http.Request, nodeID, rest string) {
-	// O(1) routing: if nodeID is not us, proxy to the correct node.
-	if nodeID != a.selfNodeID && a.resolveNodeURL != nil {
-		nodeURL := a.resolveNodeURL(nodeID)
-		if nodeURL != "" {
-			// Build the proxied URL.
-			proxyPath := "/" + rest
-			if r.URL.RawQuery != "" {
-				proxyPath += "?" + r.URL.RawQuery
-			}
-			proxyURL := nodeURL + proxyPath
-			// Mesh dial: centralized mesh client (env-aware TLS).
-			client := network.NewNetClient()
-			client.Timeout = 10 * time.Second
-			proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, proxyURL, r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			proxyResp, err := client.Do(proxyReq)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-			defer proxyResp.Body.Close()
-			w.Header().Set("Content-Type", proxyResp.Header.Get("Content-Type"))
-			w.WriteHeader(proxyResp.StatusCode)
-			_, _ = io.Copy(w, proxyResp.Body)
-			return
-		}
-	}
 	// Local serve: rest is <target>[/<pipeline>]. Rebase the URL onto the
 	// target (strip the nodeID segment) BEFORE serving — handleURLGet
 	// re-derives the pipeline segments from r.URL.Path, and leaving the
 	// nodeID segment in made the pipeline start with the target name
-	// ("unknown pipeline op \"hb\""). This is the hot path: every hinted
-	// read whose nodeId resolves to THIS node (the common single-backbone
-	// lite/phone case) lands here.
+	// ("unknown pipeline op \"hb\"").
 	r.URL.Path = "/" + rest
 	r.URL.RawPath = "" // EscapedPath() prefers RawPath — rebase both
 	target := rest
@@ -216,6 +185,12 @@ type urlRead struct {
 // handleURLGet walks the pipeline and renders the result in the requested
 // serialization format (default json).
 func (a *API) handleURLGet(w http.ResponseWriter, r *http.Request, processID string) {
+	// Every pipeline op is a read of the process (including `now` and
+	// `module`, whose metadata would otherwise leak a non-mother's view):
+	// gate the whole pipeline before walking it.
+	if a.rejectNonMotherRead(w, processID) {
+		return
+	}
 	// Split the ESCAPED path so an encoded slash (%2F) stays inside one
 	// segment (package names like harambee.dev/x/counter), then unescape
 	// each segment individually.
@@ -240,11 +215,7 @@ func (a *API) handleURLGet(w http.ResponseWriter, r *http.Request, processID str
 	}
 	rd, format, err := a.walkPipeline(processID, segs)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isNotFound(err) {
-			status = http.StatusNotFound
-		}
-		http.Error(w, err.Error(), status)
+		a.writeReadPipelineError(w, err)
 		return
 	}
 	a.renderURLRead(w, rd, format)
@@ -367,6 +338,19 @@ func isNotFound(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "not found") || strings.Contains(msg, "unknown key") ||
 		strings.Contains(msg, "unknown process") || strings.Contains(msg, "no VM registered")
+}
+
+// writeReadPipelineError maps a URL-pipeline read error: a mother-route
+// refusal is 421, other errors keep the existing 400/404 classification.
+func (a *API) writeReadPipelineError(w http.ResponseWriter, err error) {
+	if a.writeReadMisdirected(w, err) {
+		return
+	}
+	status := http.StatusBadRequest
+	if isNotFound(err) {
+		status = http.StatusNotFound
+	}
+	http.Error(w, err.Error(), status)
 }
 
 // renderURLRead renders the walked pipeline in the requested format.

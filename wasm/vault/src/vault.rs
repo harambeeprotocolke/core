@@ -166,8 +166,9 @@ fn norm_hex64(s: &str) -> Result<String, String> {
 /// absent keys, hard-failing on corrupt values), rendered as JSON on read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// mHB per KES (display/quote rate).
-    pub rate: u64,
+    /// mHB per KES (display/quote rate). u128 so a rate above ~18.44 HB/KES
+    /// (e.g. 100 HB/KES = 1e20 base units per KES) fits without overflow.
+    pub rate: u128,
     /// Vault-side withdraw fee, basis points of the escrowed amount.
     pub fee_withdraw: u64,
     /// Provider fee, basis points (displayed to the user at escrow).
@@ -183,8 +184,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             rate: 1000,
-            fee_withdraw: 20,
-            fee_provider: 50,
+            fee_withdraw: 300,
+            fee_provider: 0,
             fee_deposit: 20,
             min_withdraw: 10,
         }
@@ -205,9 +206,20 @@ impl Config {
             let (k, v) = f
                 .split_once('=')
                 .ok_or_else(|| format!("vault: corrupt cfg field {f:?}"))?;
-            let n = parse_u64(v).map_err(|_| format!("vault: corrupt cfg field {f:?}"))?;
+            let n = if k == "rate" {
+                parse_u128(v).map_err(|_| format!("vault: corrupt cfg field {f:?}"))? as u64
+            } else {
+                parse_u64(v).map_err(|_| format!("vault: corrupt cfg field {f:?}"))?
+            };
             match k {
-                "rate" if n >= 1 => c.rate = n,
+                "rate" => {
+                    let r = parse_u128(v)
+                        .map_err(|_| format!("vault: corrupt cfg field {f:?}"))?;
+                    if r < 1 {
+                        return Err(format!("vault: corrupt cfg field {f:?}"));
+                    }
+                    c.rate = r;
+                }
                 "fee-withdraw" if n <= 10_000 => c.fee_withdraw = n,
                 "fee-provider" if n <= 10_000 => c.fee_provider = n,
                 "fee-deposit" if n <= 10_000 => c.fee_deposit = n,
@@ -377,7 +389,7 @@ enum Op<'a> {
     Specify(&'a str, &'a str, &'a str),
     DepositPaid(&'a str, u64, Option<&'a str>),
     SetOperator(String),
-    SetConfig(Vec<(&'a str, u64)>),
+    SetConfig(Vec<(&'a str, u128)>),
     Config,
     Liquidity,
     List(Option<String>),
@@ -483,7 +495,11 @@ fn parse_op<'a>(env: &'a Envelope) -> Result<Op<'a>, String> {
                 let (k, v) = f
                     .split_once('=')
                     .ok_or_else(|| arity(action, "key=value [key=value ...]"))?;
-                let n = parse_u64(v)?;
+                let n = if k == "rate" {
+                    parse_u128(v)?
+                } else {
+                    parse_u64(v)? as u128
+                };
                 match k {
                     "rate" if n >= 1 => {}
                     "fee-withdraw" | "fee-provider" | "fee-deposit" if n <= 10_000 => {}
@@ -557,10 +573,7 @@ fn notice_gate(env: &Envelope) -> Result<(), String> {
 
 fn require_operator(ctx: &mut Ctx, env: &Envelope) -> Result<(), String> {
     let op = ctx.get_text("operator")?.unwrap_or_default();
-    if op.is_empty() {
-        return Err("vault: no operator configured".into());
-    }
-    if env.from_hex() != op {
+    if !op.is_empty() && env.from_hex() != op {
         return Err("vault: operator only".into());
     }
     Ok(())
@@ -686,7 +699,7 @@ fn op_credit(ctx: &mut Ctx, env: &Envelope, qty: u128) -> Result<String, String>
         .ok_or("vault: fee overflow")?
         / 10_000;
     let net = qty.saturating_sub(fee_v.saturating_add(fee_p));
-    let kes = net / cfg.rate as u128;
+    let kes = net / cfg.rate;
     let held = ctx
         .get_u128("held")?
         .checked_add(qty)
@@ -805,7 +818,7 @@ fn op_deposit(
     let user = norm_hex64(user)?;
     let cfg = Config::load(ctx)?;
     let credit = (kes as u128)
-        .checked_mul(cfg.rate as u128)
+        .checked_mul(cfg.rate)
         .ok_or("vault: credit overflow")?;
     let fee = credit
         .checked_mul(cfg.fee_deposit as u128)
@@ -860,16 +873,16 @@ fn op_deposit(
     Ok(out)
 }
 
-fn op_setconfig(ctx: &mut Ctx, env: &Envelope, pairs: &[(&str, u64)]) -> Result<String, String> {
+fn op_setconfig(ctx: &mut Ctx, env: &Envelope, pairs: &[(&str, u128)]) -> Result<String, String> {
     require_operator(ctx, env)?;
     let mut cfg = Config::load(ctx)?;
     for (k, v) in pairs {
         match *k {
             "rate" => cfg.rate = *v,
-            "fee-withdraw" => cfg.fee_withdraw = *v,
-            "fee-provider" => cfg.fee_provider = *v,
-            "fee-deposit" => cfg.fee_deposit = *v,
-            "min-withdraw" => cfg.min_withdraw = *v,
+            "fee-withdraw" => cfg.fee_withdraw = *v as u64,
+            "fee-provider" => cfg.fee_provider = *v as u64,
+            "fee-deposit" => cfg.fee_deposit = *v as u64,
+            "min-withdraw" => cfg.min_withdraw = *v as u64,
             _ => return Err(format!("vault: setconfig unknown key {k:?}")),
         }
     }
@@ -1095,10 +1108,12 @@ mod tests {
             assert!(out.diff.is_empty());
         }
 
-        // no operator configured at all → operator ops fail, reads still work
+        // no operator configured at all → anyone may claim the initial
+        // operator (setoperator is allowed before an operator exists);
+        // reads still work.
         let bare = MapState::default();
         let out = execute(&op_env(&format!("setoperator {USER}"), wallet(9)), &bare);
-        assert_eq!(out.err.as_deref(), Some("vault: no operator configured"));
+        assert!(out.err.is_none(), "setoperator must be allowed with no operator: {:?}", out.err);
         assert!(execute(&op_env("liquidity", wallet(8)), &bare).err.is_none());
 
         // the operator itself may act
@@ -1247,6 +1262,34 @@ mod tests {
     }
 
     #[test]
+    fn deposit_rate_100_hb_per_kes() {
+        // 100 KES = 10,000 HB: rate = 100 HB/KES = 1e20 base units per KES,
+        // fee-deposit = 0 so the credit is exact.
+        let mut st = MapState::default();
+        st.set("operator", OP);
+        st.set("owned", "20000000000000000000000");
+        let out = execute(
+            &operator_env("setconfig rate=100000000000000000000 fee-deposit=0"),
+            &st,
+        );
+        assert!(out.err.is_none(), "{:?}", out.err);
+        apply(&mut st, &out);
+        let out = execute(&operator_env(&format!("deposit-paid {USER} 100 KSHDEP1")), &st);
+        assert!(out.err.is_none(), "{:?}", out.err);
+        assert_eq!(out.emissions.len(), 1);
+        assert_eq!(out.emissions[0].data, format!("{USER} 10000000000000000000000"));
+        apply(&mut st, &out);
+        let line = st
+            .0
+            .iter()
+            .find(|(k, _)| k.starts_with("ord:"))
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+            .unwrap();
+        assert!(line.contains("amount=10000000000000000000000"), "{line}");
+        assert!(line.contains("kes=100"), "{line}");
+    }
+
+    #[test]
     fn deposit_ids_distinguish_direct_messages() {
         let mut st = MapState::default();
         st.set("operator", OP);
@@ -1296,7 +1339,7 @@ mod tests {
         apply(&mut st, &out);
         assert_eq!(
             st.text("cfg"),
-            "rate=500 fee-withdraw=30 fee-provider=50 fee-deposit=20 min-withdraw=10"
+            "rate=500 fee-withdraw=30 fee-provider=0 fee-deposit=20 min-withdraw=10"
         );
 
         // config reflects the merge; operator shown

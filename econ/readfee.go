@@ -1,6 +1,10 @@
 package econ
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/harambeeprotocolke/core/types"
+)
 
 // Read pricing (plan Phase 3, decision C1: COST RECOVERY, not revenue).
 //
@@ -137,3 +141,18 @@ func ReadTier(staked bool, gateway bool) int {
 // floor a read-heavy caller could make a process unable to pay for its own
 // commits. Reads refuse at the floor; commits keep working.
 const ReadReserveFloor = 10 * DefaultBaseFee
+
+// ReadEpochBudget reports the process's spendable read budget for one epoch:
+// balance minus the reserve floor, capped by types.ReadEpochBudgetCap when it
+// is > 0. Returns 0 when the balance is at or below the floor. The cap is 0
+// in MVP, meaning no cap.
+func ReadEpochBudget(balance uint64) uint64 {
+	if balance <= ReadReserveFloor {
+		return 0
+	}
+	budget := balance - ReadReserveFloor
+	if types.ReadEpochBudgetCap > 0 && budget > types.ReadEpochBudgetCap {
+		budget = types.ReadEpochBudgetCap
+	}
+	return budget
+}

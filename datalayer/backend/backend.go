@@ -4,10 +4,12 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
 
@@ -123,18 +125,33 @@ func NewBadgerWithBudget(dir string, memBudget int64) (*Badger, error) {
 	opts.BlockCacheSize = b.Share(1.0/16, 16<<20, 1<<30)  // 16 MiB..1 GiB
 	opts.IndexCacheSize = b.Share(1.0/64, 0, 256<<20)     // 0..256 MiB
 	opts.MemTableSize = b.Share(1.0/64, 8<<20, 128<<20)   // 8..128 MiB
-	opts.ValueLogFileSize = b.Share(1.0/8, 32<<20, 1<<30) // 32 MiB..1 GiB
+	opts.ValueLogFileSize = 64 << 20 // 64 MiB max vlog file
 	if memBudget < 2<<30 {
 		// Small boxes: fewer background compactors and memtables keep IO
 		// bursts short; large hosts keep Badger's defaults.
 		opts.NumCompactors = 2
 		opts.NumMemtables = 2
 	}
-	db, err := badger.Open(opts)
-	if err != nil {
-		return nil, err
+	type result struct {
+		db  *badger.DB
+		err error
 	}
-	return &Badger{db: db}, nil
+	ch := make(chan result, 1)
+	go func() {
+		db, err := badger.Open(opts)
+		ch <- result{db: db, err: err}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return &Badger{db: res.db}, nil
+	case <-ctx.Done():
+		return nil, errors.New("backend: badger open timed out")
+	}
 }
 
 // Put implements Store.

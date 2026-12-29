@@ -80,17 +80,16 @@ func (a *API) serveApp(w http.ResponseWriter, r *http.Request, app, rest string)
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if a.rejectNonMotherRead(w, processID) {
+			return
+		}
 		segs := pipeline
 		if len(segs) == 0 {
 			segs = []string{"now"}
 		}
 		rd, format, err := a.walkPipeline(processID, segs)
 		if err != nil {
-			status := http.StatusBadRequest
-			if isNotFound(err) {
-				status = http.StatusNotFound
-			}
-			http.Error(w, err.Error(), status)
+			a.writeReadPipelineError(w, err)
 			return
 		}
 		a.renderURLRead(w, rd, format)
@@ -115,8 +114,14 @@ func (a *API) serveAppAssetViaProcess(w http.ResponseWriter, r *http.Request, pr
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.rejectNonMotherRead(w, proc.ID) {
+		return
+	}
 	out, _, _, _, err := a.backend.ReadProcess(proc.ID, "get-manifest", nil)
 	if err != nil {
+		if a.writeReadMisdirected(w, err) {
+			return
+		}
 		http.Error(w, "no manifest deployed", http.StatusNotFound)
 		return
 	}
@@ -134,6 +139,9 @@ func (a *API) serveAppAssetViaProcess(w http.ResponseWriter, r *http.Request, pr
 		// Serve the asset from the process state via content address.
 		refOut, _, _, _, err := a.backend.ReadProcess(proc.ID, "get-asset-ref", []string{assetPath})
 		if err != nil {
+			if a.writeReadMisdirected(w, err) {
+				return
+			}
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
 		}
@@ -171,17 +179,16 @@ func (a *API) serveAppAssetViaProcess(w http.ResponseWriter, r *http.Request, pr
 	}
 	// Process target: delegate to the URL pipeline.
 	processID, _ := strings.CutPrefix(route.Target, "process:")
+	if a.rejectNonMotherRead(w, processID) {
+		return
+	}
 	segs := pipeline
 	if len(segs) == 0 {
 		segs = []string{"now"}
 	}
 	rd, format, err := a.walkPipeline(processID, segs)
 	if err != nil {
-		status := http.StatusBadRequest
-		if isNotFound(err) {
-			status = http.StatusNotFound
-		}
-		http.Error(w, err.Error(), status)
+		a.writeReadPipelineError(w, err)
 		return
 	}
 	a.renderURLRead(w, rd, format)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/harambeeprotocolke/core/crypto/hash"
 	"github.com/harambeeprotocolke/core/econ"
 )
 
@@ -20,6 +21,30 @@ type readBudgetier interface {
 	// DeductRead debits fee and returns the remaining balance. It must refuse
 	// (error) rather than dip below econ.ReadReserveFloor.
 	DeductRead(processID string, fee uint64) (uint64, error)
+}
+
+// readEpochBudgetier is the optional backend surface for parallel reads
+// (parallel-reads-batch-fee-settlement): reports this node's read share and
+// refill for a process so the access layer can refuse reads that exceed the
+// per-mother cap.
+type readEpochBudgetier interface {
+	ReadShare(processID string) (uint64, bool)
+	ReadRefill(processID string) uint64
+	RecordReadUsed(processID string, amount uint64)
+	ReadUsedEpoch(processID string) uint64
+	ResetReadUsedEpoch(processID string)
+	// RequestReadRefill asks the mothers for additional read allowance when
+	// this node has exhausted its share (best-effort; the read is still
+	// refused until the refill log applies).
+	RequestReadRefill(processID string)
+}
+
+// readReserver is the atomic admission surface: ReserveRead reserves fee
+// against the mother's local epoch cap and records an audit receipt in ONE
+// step, so concurrent reads cannot exceed the cap and retries cannot double
+// charge.
+type readReserver interface {
+	ReserveRead(processID string, fee uint64, keyHash, proofHash, responseHash hash.H256) (ok bool, needRefill bool)
 }
 
 // readPricingEnabled is the rollout flag (4.1). It defaults OFF: an upgraded

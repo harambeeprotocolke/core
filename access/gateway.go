@@ -7,12 +7,9 @@ import (
 	"math"
 	"math/big"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 
 	"github.com/harambeeprotocolke/core/crypto/hash"
-	"github.com/harambeeprotocolke/core/network"
 	"github.com/harambeeprotocolke/core/scp"
 )
 
@@ -29,7 +26,7 @@ type GatewayBackend interface {
 }
 
 // GatewayAPI provides HTTP endpoints for phone read gateways (SDD §21.6):
-// registration, heartbeat, usage reporting, and reward claims.
+// registration, heartbeat, and usage reporting.
 type GatewayAPI struct {
 	backend GatewayBackend
 }
@@ -44,8 +41,6 @@ func (g *GatewayAPI) Register(register func(pattern string, h func(w http.Respon
 	register("/api/v1/gateway/register", g.handleRegister)
 	register("/api/v1/gateway/heartbeat", g.handleHeartbeat)
 	register("/api/v1/gateway/report-usage", g.handleReportUsage)
-	register("/api/v1/gateway/claim", g.handleClaim)
-	register("/api/v1/gateway/topup", g.handleTopupPool)
 	register("/api/v1/gateway/status", g.handleStatus)
 	register("/api/v1/gateway/list", g.handleList)
 	// Fiat withdrawals / P2P moved out of core (W4): the vault process owns
@@ -61,10 +56,9 @@ func (g *GatewayAPI) Register(register func(pattern string, h func(w http.Respon
 const gatewayProcess = "gateway"
 
 // gwRead runs one of the gateway module's read handlers (gateway / usage /
-// rewards / pool / list) through the access backend. Node.ReadProcess
-// forwards the read one hop to the registry's primary mother when this node
-// does not replicate the gateway (decision D1), so every node answers the
-// same way — the access layer must never assume local gateway state.
+// list) through the access backend. Reads are mother-only:
+// a non-mother returns a typed NotMotherError instead of forwarding, and the
+// caller maps it to 421 not_mother with the gateway process's mother route.
 func gwRead(b Backend, fn string, args ...string) ([]byte, error) {
 	out, _, _, _, err := b.ReadProcess(gatewayProcess, fn, args)
 	if err != nil {
@@ -169,6 +163,9 @@ func (g *GatewayAPI) handleRegister(w http.ResponseWriter, r *http.Request) {
 	data := fmt.Sprintf("register %s %s", req.Address, req.URL)
 	output, err := g.backend.ExecuteGateway(data)
 	if err != nil {
+		if writeNotPrimaryError(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -200,6 +197,9 @@ func (g *GatewayAPI) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	data := fmt.Sprintf("heartbeat %s", req.Address)
 	output, err := g.backend.ExecuteGateway(data)
 	if err != nil {
+		if writeNotPrimaryError(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -231,119 +231,19 @@ func (g *GatewayAPI) handleReportUsage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bytesServed := req.BytesServed
-	// Apply abuse-detection reward multipliers: datacenter (VPS) IPs and
-	// duplicate IPs earn reduced rewards. Tagging is non-blocking, but the
-	// reported usage (which drives rewards) is scaled down.
-	if rec, err := GetGatewayRecord(g.backend, req.Address); err == nil && rec != nil {
-		ip := network.NodeIP(rec.URL)
-		if ip != "" {
-			mult := 1.0
-			if network.IsDatacenterIP(ip) {
-				mult = 0.5
-				if v := strings.TrimSpace(os.Getenv("HB_DATACENTER_REWARD_MULT")); v != "" {
-					if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
-						mult = f
-					}
-				}
-			}
-			// Duplicate IP: count gateways sharing this IP.
-			dupCount := 0
-			if listRaw, err := gwRead(g.backend, "list"); err == nil {
-				var addrs []string
-				if json.Unmarshal(listRaw, &addrs) == nil {
-					for _, a := range addrs {
-						if r2, err := GetGatewayRecord(g.backend, a); err == nil && r2 != nil && network.NodeIP(r2.URL) == ip {
-							dupCount++
-						}
-					}
-				}
-			}
-			if dupCount > 1 {
-				dm := 0.7
-				if v := strings.TrimSpace(os.Getenv("HB_DUPLICATE_IP_REWARD_MULT")); v != "" {
-					if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
-						dm = f
-					}
-				}
-				mult *= dm
-			}
-			if mult != 1.0 {
-				bytesServed = uint64(float64(bytesServed) * mult)
-			}
-		}
-	}
 	usageJSON := fmt.Sprintf(`{"bytesServed":%d,"requestsServed":%d}`, bytesServed, req.RequestsServed)
 	data := fmt.Sprintf("report-usage %s %s", req.Address, usageJSON)
 	output, err := g.backend.ExecuteGateway(data)
 	if err != nil {
+		if writeNotPrimaryError(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "result": output})
-}
-
-// handleClaim claims accumulated rewards.
-// POST /api/v1/gateway/claim
-// Body: {"address": "gw1"}
-func (g *GatewayAPI) handleClaim(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		Address string `json:"address"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if req.Address == "" {
-		http.Error(w, "address required", http.StatusBadRequest)
-		return
-	}
-
-	data := fmt.Sprintf("claim %s", req.Address)
-	output, err := g.backend.ExecuteGateway(data)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "address": req.Address, "result": output})
-}
-
-// handleTopupPool adds tokens to the Read Pool.
-// POST /api/v1/gateway/topup
-// Body: {"amount": 1000000}
-func (g *GatewayAPI) handleTopupPool(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		Amount uint64 `json:"amount"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if req.Amount == 0 {
-		http.Error(w, "amount required", http.StatusBadRequest)
-		return
-	}
-
-	data := fmt.Sprintf("topup-pool %d", req.Amount)
-	output, err := g.backend.ExecuteGateway(data)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "result": output, "amount": req.Amount})
 }
 
 // handleStatus returns a gateway's status.
@@ -357,6 +257,9 @@ func (g *GatewayAPI) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := gwRead(g.backend, "gateway", address)
 	if err != nil {
+		if writeReadError(w, err) {
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			http.Error(w, "gateway not found", http.StatusNotFound)
 			return
@@ -369,7 +272,7 @@ func (g *GatewayAPI) handleStatus(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-// handleList returns all registered gateways with pool and usage stats.
+// handleList returns all registered gateways with usage stats.
 // GET /api/v1/gateway/list
 func (g *GatewayAPI) handleList(w http.ResponseWriter, r *http.Request) {
 	// The module's list handler returns the registered addresses (bare
@@ -379,6 +282,9 @@ func (g *GatewayAPI) handleList(w http.ResponseWriter, r *http.Request) {
 	// each read forwards one hop to the primary mother (decision D1).
 	rawAddrs, err := gwRead(g.backend, "list")
 	if err != nil {
+		if writeReadError(w, err) {
+			return
+		}
 		http.Error(w, "gateway registry unavailable: "+err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -413,22 +319,13 @@ func (g *GatewayAPI) handleList(w http.ResponseWriter, r *http.Request) {
 				totalRequests += usage.RequestsServed
 			}
 		}
-		if rewardRaw, err := gwRead(g.backend, "rewards", addr); err == nil {
-			_ = json.Unmarshal(rewardRaw, &entry.Rewards)
-		}
 		gateways = append(gateways, entry)
-	}
-
-	var pool uint64
-	if poolRaw, err := gwRead(g.backend, "pool"); err == nil {
-		_ = json.Unmarshal(poolRaw, &pool)
 	}
 
 	resp := GatewayListResponse{
 		Gateways:      gateways,
 		Count:         len(gateways),
 		ActiveCount:   activeCount,
-		Pool:          pool,
 		TotalBytes:    totalBytes,
 		TotalRequests: totalRequests,
 	}
@@ -442,46 +339,13 @@ func (g *GatewayAPI) handleList(w http.ResponseWriter, r *http.Request) {
 // unknown keys (epoch/settlement bookkeeping) are not exposed.
 func ReadGatewayState(b Backend, key string) ([]byte, error) {
 	switch {
-	case key == "gw:pool":
-		return gwRead(b, "pool")
 	case strings.HasPrefix(key, "gw:usage:"):
 		return gwRead(b, "usage", strings.TrimPrefix(key, "gw:usage:"))
-	case strings.HasPrefix(key, "gw:rewards:"):
-		return gwRead(b, "rewards", strings.TrimPrefix(key, "gw:rewards:"))
-	case strings.HasPrefix(key, "gw:") && !strings.Contains(strings.TrimPrefix(key, "gw:"), ":") && key != "gw:poolmark":
+	case strings.HasPrefix(key, "gw:") && !strings.Contains(strings.TrimPrefix(key, "gw:"), ":"):
 		return gwRead(b, "gateway", strings.TrimPrefix(key, "gw:"))
 	default:
 		return nil, fmt.Errorf("gateway: unsupported state key %q", key)
 	}
-}
-
-// GetGatewayPool returns the Read Pool balance.
-func GetGatewayPool(b Backend) (uint64, error) {
-	raw, err := gwRead(b, "pool")
-	if err != nil {
-		return 0, err
-	}
-	var pool uint64
-	if err := json.Unmarshal(raw, &pool); err != nil {
-		return 0, err
-	}
-	return pool, nil
-}
-
-// GetGatewayRewards returns a gateway's reward balance.
-func GetGatewayRewards(b Backend, address string) (uint64, error) {
-	raw, err := gwRead(b, "rewards", address)
-	if err != nil {
-		if strings.Contains(err.Error(), "no rewards") {
-			return 0, nil // never earned — the old missing-key answer
-		}
-		return 0, err
-	}
-	var rewards uint64
-	if err := json.Unmarshal(raw, &rewards); err != nil {
-		return 0, err
-	}
-	return rewards, nil
 }
 
 // GatewayListEntry is a single gateway in the list response.
@@ -489,7 +353,6 @@ type GatewayListEntry struct {
 	GatewayRecord
 	BytesServed    uint64 `json:"bytesServed"`
 	RequestsServed uint64 `json:"requestsServed"`
-	Rewards        uint64 `json:"rewards"`
 }
 
 // GatewayListResponse is the response for GET /api/v1/gateway/list.
@@ -497,7 +360,6 @@ type GatewayListResponse struct {
 	Gateways      []GatewayListEntry `json:"gateways"`
 	Count         int                `json:"count"`
 	ActiveCount   int                `json:"activeCount"`
-	Pool          uint64             `json:"pool"`
 	TotalBytes    uint64             `json:"totalBytes"`
 	TotalRequests uint64             `json:"totalRequests"`
 }
@@ -529,7 +391,6 @@ func GetGatewayRecord(b Backend, address string) (*GatewayRecord, error) {
 type UsageRecord struct {
 	BytesServed    uint64 `json:"bytesServed"`
 	RequestsServed uint64 `json:"requestsServed"`
-	LastClaimAt    int64  `json:"lastClaimAt"`
 }
 
 // GetGatewayUsage returns a gateway's usage record.

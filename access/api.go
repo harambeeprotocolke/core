@@ -4,15 +4,12 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"time"
+	"sync"
 
 	"github.com/harambeeprotocolke/core/crypto/hash"
 	"github.com/harambeeprotocolke/core/econ"
-	"github.com/harambeeprotocolke/core/network"
 	"github.com/harambeeprotocolke/core/scp"
 	"github.com/harambeeprotocolke/core/state/smt"
 	"github.com/harambeeprotocolke/core/types"
@@ -89,6 +86,10 @@ type API struct {
 	billing bool
 	// epochFold is the settlement hook (see SetEpochFold).
 	epochFold func(epoch uint64, bills []ReadBill) bool
+	// admitMu serializes duplicate-check + atomic reservation + metering for
+	// a read, so two concurrent copies of the same request cannot both
+	// reserve/bill.
+	admitMu sync.Mutex
 	// selfIDs are ADDITIONAL identity forms that count as "self" when
 	// matching process.Mothers entries: the gossip nodeID (SHA256(pubkey +
 	// URL + timestamp)) and any legacy form. A node can be referenced by
@@ -379,19 +380,7 @@ func (a *API) submitTx(w http.ResponseWriter, req TxRequest) {
 	if err != nil {
 		// Single-writer ingress: only the process's primary mother signs and
 		// admits. Tell the caller where the primary actually is.
-		var pi primaryInfo
-		if errors.As(err, &pi) {
-			processID, primary, primaryID, primaryURL, selfID, selfURL := pi.PrimaryInfo()
-			writeJSON(w, http.StatusMisdirectedRequest, map[string]any{
-				"error":       "not_primary",
-				"message":     err.Error(),
-				"process":     processID,
-				"primary":     primary,
-				"primary_id":  primaryID,
-				"primary_url": primaryURL,
-				"self":        selfID,
-				"self_url":    selfURL,
-			})
+		if writeNotPrimaryError(w, err) {
 			return
 		}
 		resp.Error = err.Error()
@@ -411,6 +400,9 @@ func (a *API) submitTx(w http.ResponseWriter, req TxRequest) {
 // §10.2): a read never touches the mempool or the executor.
 func (a *API) handleState(w http.ResponseWriter, r *http.Request) {
 	processID := r.URL.Query().Get("process")
+	if a.rejectNonMotherRead(w, processID) {
+		return
+	}
 	st, ok := a.backend.State(processID)
 	if !ok {
 		http.Error(w, "unknown process", http.StatusNotFound)
@@ -494,38 +486,21 @@ func (a *API) SetSlotSource(fn func(processID string) uint64) { a.slotFn = fn }
 // handleKey serves a single state value with its Merkle proof (the
 // proof-carrying read path). Reads never touch the consensus layer.
 //
-// Optimization: if the client sends a nodeID hint AND this node is not
-// the mother for that process, we can forward directly to the correct
-// mother in O(1) — skipping the hash ring traversal entirely.
+// Reads are mother-only: a non-mother returns 421 not_mother with the
+// process's mother route (node IDs + URLs) and never proxies or forwards the
+// request. A nodeID hint is advisory only; if this node is a mother it serves
+// locally, otherwise the client retargets from the 421 response.
 func (a *API) handleKey(w http.ResponseWriter, r *http.Request) {
 	processID := r.URL.Query().Get("process")
 	key := r.URL.Query().Get("key")
-	nodeIDHint := r.URL.Query().Get("nodeID") // O(1) routing hint
 	if processID == "" || key == "" {
 		http.Error(w, "missing process or key", http.StatusBadRequest)
 		return
 	}
-	// O(1) routing: if caller knows the mother's nodeID and we're not it,
-	// forward directly to the mother — no ring traversal needed.
-	if nodeIDHint != "" && nodeIDHint != a.selfNodeID && a.resolveNodeURL != nil {
-		motherURL := a.resolveNodeURL(nodeIDHint)
-		if motherURL != "" {
-			// Proxy the request to the correct mother. Mesh dial: use the
-			// centralized mesh client (env-aware TLS; dev = self-signed).
-			proxyURL := motherURL + "/api/v1/key?process=" + processID + "&key=" + key
-			client := network.NewNetClient()
-			client.Timeout = 10 * time.Second
-			proxyResp, err := client.Get(proxyURL)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-			defer proxyResp.Body.Close()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(proxyResp.StatusCode)
-			_, _ = io.Copy(w, proxyResp.Body)
-			return
-		}
+	// Refuse before admission/billing: a misdirected read must not consume
+	// rate-limit budget or meter a read this node is not authoritative for.
+	if a.rejectNonMotherRead(w, processID) {
+		return
 	}
 	// Edge admission (D2): charged BEFORE the work, so a rejected read costs
 	// nothing. A miss is the class this endpoint sells.
@@ -542,21 +517,12 @@ func (a *API) handleKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
-	// Owner budget (W3.4): a process at its reserve floor refuses READS but
-	// keeps transacting — reads must never starve commit fees. Billing is off
-	// at rollout rung 1, so this only runs when an operator opted in.
-	if a.billing {
-		if rb, ok := a.backend.(readBudgetier); ok {
-			if bal, found := rb.ReadBudget(processID); !found || bal < econ.ReadReserveFloor+a.reads.Price().Fee(econ.ReadStateMiss, 0) {
-				http.Error(w, "read budget exhausted: top up the process", http.StatusPaymentRequired)
-				return
-			}
-		}
-	}
-
-	// Default: local lookup (this node IS the mother or no hint provided).
+	// Default: local lookup (this node IS a mother of the process).
 	value, proof, root, err := a.backend.StateProof(processID, key)
 	if err != nil {
+		if a.writeReadMisdirected(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
@@ -571,21 +537,55 @@ func (a *API) handleKey(w http.ResponseWriter, r *http.Request) {
 	if a.reads != nil {
 		price := a.reads.Price()
 		fee := price.Fee(econ.ReadStateMiss, len(value))
-		// Meter FIRST: an identical response is the same read (a retry or a
-		// replay), so it must not be billed again — which also means the debit
-		// must follow the meter, never precede it.
-		fresh := a.reads.Meter(caller, processID, econ.ReadStateMiss,
-			ReadReceipt(value, proof, root, slot), fee)
-		// A pass is prepaid by its issuer: the owner is not charged again for
-		// a read the pass already covered.
-		if fresh && a.billing && !passAdmitted {
+		receipt := ReadReceipt(value, proof, root, slot)
+		a.admitMu.Lock()
+		duplicate := a.reads.HasReceipt(receipt)
+		if !duplicate && a.billing {
+			// Owner budget (W3.4): exact fee including payload bytes, checked
+			// against the same reserve floor admission uses.
 			if rb, ok := a.backend.(readBudgetier); ok {
-				if _, derr := rb.DeductRead(processID, fee); derr != nil {
+				if bal, found := rb.ReadBudget(processID); !found || bal < econ.ReadReserveFloor+fee {
+					a.admitMu.Unlock()
 					http.Error(w, "read budget exhausted: top up the process", http.StatusPaymentRequired)
 					return
 				}
 			}
+			if rr, ok := a.backend.(readReserver); ok {
+				proofBuf := append(append([]byte{}, proof.Key...), proof.Value...)
+				okReserve, needRefill := rr.ReserveRead(processID, fee,
+					hash.Sum256([]byte(key)), hash.Sum256(proofBuf), receipt)
+				if !okReserve {
+					if needRefill {
+						if rq, ok := a.backend.(interface{ RequestReadRefill(string) }); ok {
+							go rq.RequestReadRefill(processID)
+						}
+					}
+					a.admitMu.Unlock()
+					w.Header().Set("Retry-After", "1")
+					http.Error(w, "read share exhausted: retry later", http.StatusPaymentRequired)
+					return
+				}
+			} else if reb, ok := a.backend.(readEpochBudgetier); ok {
+				share, found := reb.ReadShare(processID)
+				if found {
+					refill := reb.ReadRefill(processID)
+					if share == 0 || reb.ReadUsedEpoch(processID)+fee > share+refill {
+						if share > 0 {
+							go reb.RequestReadRefill(processID)
+						}
+						a.admitMu.Unlock()
+						w.Header().Set("Retry-After", "1")
+						http.Error(w, "read share exhausted: retry later", http.StatusPaymentRequired)
+						return
+					}
+					reb.RecordReadUsed(processID, fee)
+				}
+			}
 		}
+		// Meter only served reads. A duplicate increments the duplicate
+		// counter and returns false without charging again.
+		_ = a.reads.Meter(caller, processID, econ.ReadStateMiss, receipt, fee)
+		a.admitMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, KeyResponse{
 		Key: key, Value: value, Proof: proof, Root: root,
@@ -707,6 +707,9 @@ func (a *API) handleSSRRender(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "process and path required", http.StatusBadRequest)
 		return
 	}
+	if a.rejectNonMotherRead(w, req.Process) {
+		return
+	}
 	// Build render args for the SSR Read handler.
 	args := []string{req.Path}
 	if req.Props != "" {
@@ -714,6 +717,9 @@ func (a *API) handleSSRRender(w http.ResponseWriter, r *http.Request) {
 	}
 	output, _, _, _, err := a.backend.ReadProcess(req.Process, "render", args)
 	if err != nil {
+		if a.writeReadMisdirected(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

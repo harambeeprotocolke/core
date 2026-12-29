@@ -134,7 +134,7 @@ func HNSModuleBytes() []byte {
 }
 
 // GatewayModuleBytes returns the compiled gateway registry artifact — phone
-// read gateways, uptime, usage and pro-rata rewards as code-as-data. Like the
+// read gateways, uptime and usage as code-as-data. Like the
 // HNS module, the core process's genesis ModuleID is the hash of THESE
 // bytes, so the published artifact IS the running module (I-PKG-2).
 func GatewayModuleBytes() []byte {

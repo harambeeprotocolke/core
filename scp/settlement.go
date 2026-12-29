@@ -3,7 +3,7 @@ package scp
 // W7 — the fee-fold (settlement-in-hb-sequence). Before this wave, every
 // non-hb log performed its HB-ledger effects as commit-time SIDE-WRITES:
 // settleFee debited the payer, settlePayments credited the Fund / Read Pool /
-// executor / children / owner, claims paid out of the read pool, spawns
+// executor / children / owner, spawns
 // funded endowments and topups moved money — all in the ARRIVAL order of
 // that log on that node, interleaved arbitrarily with hb's own logs whose
 // diffs carry ABSOLUTE balances computed from an exec-time snapshot. The
@@ -44,6 +44,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -81,6 +83,18 @@ func IsBillRequest(msg types.Message) bool {
 		strings.HasPrefix(string(msg.Data), BillAction+" ")
 }
 
+// ReadSettleAction is the direct (node-signed) message prefix carrying a
+// read-epoch settlement. The primary mother of a process sends it to hb at
+// epoch close; it debits the process wallet once for all reads served in
+// the epoch and credits Fund / Read Pool / serving mothers / owner.
+const ReadSettleAction = "readsettle"
+
+// IsReadSettleRequest reports whether msg is a read-epoch settlement.
+func IsReadSettleRequest(msg types.Message) bool {
+	return msg.FromProcess == "" && msg.ProcessID == GenesisTokenID &&
+		strings.HasPrefix(string(msg.Data), ReadSettleAction+" ")
+}
+
 // IsEngineManaged reports whether a message's execution is intercepted by
 // the engine rather than the target's VM: folded settlements, bills, IPC
 // topups, and the owner/management command shapes (topup, setfeepolicy,
@@ -95,7 +109,7 @@ func IsBillRequest(msg types.Message) bool {
 // sender is simply drained sequentially — where the VM rejects it exactly
 // as it would have in the batch.
 func IsEngineManaged(msg types.Message) bool {
-	if IsSettlementRequest(msg) || IsBillRequest(msg) {
+	if IsSettlementRequest(msg) || IsBillRequest(msg) || IsReadSettleRequest(msg) {
 		return true
 	}
 	data := string(msg.Data)
@@ -120,7 +134,11 @@ func IsEngineManaged(msg types.Message) bool {
 func MotherContainsAddr(mothers []string, addr hash.H256) bool {
 	want := hexLower(addr)
 	for _, m := range mothers {
-		if strings.EqualFold(m, want) {
+		entry := strings.TrimSpace(m)
+		if strings.EqualFold(entry, want) {
+			return true
+		}
+		if h, ok := canonicalHex32(entry); ok && h == want {
 			return true
 		}
 	}
@@ -225,7 +243,6 @@ func settlementPolicyMode(p *types.Process) string {
 //
 //	fee <mode> <fee> <sender> <procwallet> <executor> <owner> ok|failed [children…]
 //	spawn <fee> <endowment> <deployer> <procwallet> <executor> <owner>
-//	claim <mode> <fee> <sender> <procwallet> <executor> <owner> ok|failed <amt> <addr>
 //	topup <amount> <sender> <procwallet>
 //	bill <amount> <procwallet>    (W7b — origin-built by handleBill, no parent)
 func (s *SCP) settlementInstruction(log *types.ExecutionLog, p *types.Process) (string, error) {
@@ -254,24 +271,6 @@ func (s *SCP) settlementInstruction(log *types.ExecutionLog, p *types.Process) (
 		}
 		return fmt.Sprintf("topup %d %s %s", amount, sender, ProcWalletHex(p)), nil
 	}
-	if p != nil && p.ID == "gateway" && strings.HasPrefix(string(log.Outputs), "ok claimed ") {
-		claimAmt, claimAddr := uint64(0), "-"
-		if !log.Failed {
-			var amt uint64
-			var addr string
-			if _, err := fmt.Sscanf(string(log.Outputs), "ok claimed %d mHB for %s", &amt, &addr); err == nil && amt > 0 && addr != "" {
-				if addrHex, ok := normalizeHexAddress(addr); ok {
-					claimAmt, claimAddr = amt, addrHex
-				}
-			}
-		}
-		verdict := "ok"
-		if log.Failed {
-			verdict = "failed"
-		}
-		return fmt.Sprintf("claim %s %d %s %s %s %s %s %d %s",
-			settlementPolicyMode(p), log.Fee, sender, ProcWalletHex(p), executor, owner, verdict, claimAmt, claimAddr), nil
-	}
 	mode, wallet := "owner", ""
 	if p != nil {
 		mode = settlementPolicyMode(p)
@@ -288,22 +287,6 @@ func (s *SCP) settlementInstruction(log *types.ExecutionLog, p *types.Process) (
 	return strings.Join(parts, " "), nil
 }
 
-// gatewayClaimPayout reports whether log is a gateway claim whose output
-// paid a positive amount to a named address. It is the one predicate shared
-// by the fold emitter, the canonical instruction builder and the inline
-// payout, so "a claim paid out" cannot mean different things in each.
-func gatewayClaimPayout(log *types.ExecutionLog) bool {
-	if log == nil || log.Failed || log.ProcessID != "gateway" {
-		return false
-	}
-	var amt uint64
-	var addr string
-	if _, err := fmt.Sscanf(string(log.Outputs), "ok claimed %d mHB for %s", &amt, &addr); err != nil {
-		return false
-	}
-	return amt > 0 && addr != ""
-}
-
 // appendSettlementEmission seals the fold instruction for a committed log
 // into the log's signed body as an async emission to hb. Called by the
 // producing paths (execLog for messages, PublishSpawn, handleTopUp) BEFORE
@@ -314,12 +297,7 @@ func (s *SCP) appendSettlementEmission(log *types.ExecutionLog, p *types.Process
 	if log == nil || !s.settlementEligible(p) {
 		return
 	}
-	// Gateway claims are FEE-FREE (SDD §21.9), but they still move HB from
-	// the Read Pool's wallet to the claimant. Gating the fold on fee != 0
-	// meant a claim zeroed gw:rewards and debited gw:pool while paying
-	// nobody: the claimed rewards vanished. A claim that paid out must fold
-	// exactly like a fee-bearing log.
-	if log.Fee == 0 && !gatewayClaimPayout(log) {
+	if log.Fee == 0 {
 		return
 	}
 	instr, err := s.settlementInstruction(log, p)
@@ -441,12 +419,12 @@ func (s *SCP) handleBill(ctx context.Context, msg types.Message, p *types.Proces
 		s.mu.RUnlock()
 		return nil, fmt.Errorf("scp: bill: billed process %q not registered", fields[1])
 	}
-	mothers := append([]string(nil), billed.Mothers...)
+	_, _, mothers, _ := s.readSettleTermsLocked(billed)
 	wallet := ProcWalletHex(billed)
 	canPay := s.procWalletCanPayLocked(billed, amount)
 	s.mu.RUnlock()
 	if !MotherContainsAddr(mothers, msg.From) {
-		return nil, fmt.Errorf("scp: bill: %x is not a mother of %q", msg.From, fields[1])
+		return nil, fmt.Errorf("scp: bill: %x is not a canonical mother of %q", msg.From, fields[1])
 	}
 	if !canPay {
 		return nil, fmt.Errorf("%w: bill wallet %s cannot pay %d mHB", types.ErrTankEmpty, wallet, amount)
@@ -463,6 +441,266 @@ func (s *SCP) handleBill(ctx context.Context, msg types.Message, p *types.Proces
 		Priority:       msg.Priority,
 		Slot:           slot,
 		Fee:            0, // engine-internal: a bill is a protocol action, not a paid message
+		Owner:          p.Owner,
+		Sender:         msg.From,
+		ExecutorID:     signer.Address(),
+		ExecutorPubKey: signer.PublicKeyBytes(),
+		Timestamp:      types.Now(),
+		Status:         types.StatusSubmitted,
+	}
+	if err := signLog(log, signer); err != nil {
+		return nil, err
+	}
+	return s.commitSettlement(p, log)
+}
+
+// readSettlePair is one validated mother usage entry in a read settlement.
+type readSettlePair struct {
+	mother string
+	used   uint64
+	hash   hash.H256
+}
+
+func canonicalHex32(s string) (string, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// parseReadSettlePairs validates mother:used:statementHash entries. It rejects
+// malformed, duplicate, zero-used, or duplicate-statement pairs.
+func parseReadSettlePairs(raw []string) ([]readSettlePair, uint64, error) {
+	if len(raw) == 0 {
+		return nil, 0, fmt.Errorf("scp: readsettle: no pairs")
+	}
+	seenMother := map[string]bool{}
+	seenHash := map[string]bool{}
+	out := make([]readSettlePair, 0, len(raw))
+	var sum uint64
+	for _, entry := range raw {
+		parts := strings.Split(entry, ":")
+		if len(parts) != 3 {
+			return nil, 0, fmt.Errorf("scp: readsettle: malformed pair %q", entry)
+		}
+		mother, ok := canonicalHex32(parts[0])
+		if !ok {
+			return nil, 0, fmt.Errorf("scp: readsettle: non-canonical mother %q", parts[0])
+		}
+		if seenMother[mother] {
+			return nil, 0, fmt.Errorf("scp: readsettle: duplicate mother %q", mother)
+		}
+		used, err := strconv.ParseUint(parts[1], 10, 64)
+		if err != nil || used == 0 {
+			return nil, 0, fmt.Errorf("scp: readsettle: malformed used %q", parts[1])
+		}
+		h, ok := canonicalHex32(parts[2])
+		if !ok {
+			return nil, 0, fmt.Errorf("scp: readsettle: malformed statement hash %q", parts[2])
+		}
+		if h == strings.Repeat("0", 64) {
+			return nil, 0, fmt.Errorf("scp: readsettle: zero statement hash")
+		}
+		if seenHash[h] {
+			return nil, 0, fmt.Errorf("scp: readsettle: duplicate statement hash %q", h)
+		}
+		if sum > math.MaxUint64-used {
+			return nil, 0, fmt.Errorf("scp: readsettle: used overflow")
+		}
+		sum += used
+		seenMother[mother] = true
+		seenHash[h] = true
+		var hh hash.H256
+		rawH, _ := hex.DecodeString(h)
+		copy(hh[:], rawH)
+		out = append(out, readSettlePair{mother: mother, used: used, hash: hh})
+	}
+	return out, sum, nil
+}
+
+// canonicalMotherKeyLocked resolves a process.Mothers entry to its canonical
+// 32-byte hex key. Caller must hold s.mu (read or write).
+func (s *SCP) canonicalMotherKeyLocked(entry string) string {
+	if h, ok := canonicalHex32(entry); ok {
+		return h
+	}
+	if s.ring != nil {
+		if id := s.ring.URLToNodeID(entry); id != "" {
+			if h, ok := canonicalHex32(id); ok {
+				return h
+			}
+			return strings.ToLower(id)
+		}
+	}
+	if s.selfNodeID != "" && (entry == s.selfURL || strings.EqualFold(entry, s.selfNodeID)) {
+		return strings.ToLower(s.selfNodeID)
+	}
+	return strings.ToLower(strings.TrimSpace(entry))
+}
+
+// readSettleTermsLocked derives the deterministic epoch allowance and shares
+// for a billed process from replicated inputs. Caller must hold s.mu.
+func (s *SCP) readSettleTermsLocked(p *types.Process) (uint64, map[string]uint64, []string, string) {
+	seen := map[string]bool{}
+	mothers := make([]string, 0, len(p.Mothers))
+	for _, m := range p.Mothers {
+		k := s.canonicalMotherKeyLocked(m)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		mothers = append(mothers, k)
+	}
+	primary := s.canonicalMotherKeyLocked(p.PrimaryMother)
+	if primary == "" && len(mothers) > 0 {
+		primary = mothers[0]
+	}
+	if primary != "" && !seen[primary] {
+		mothers = append([]string{primary}, mothers...)
+	}
+	allowance := econ.ReadEpochBudget(s.procWalletBalanceLocked(p))
+	bondOf := func(m string) uint64 {
+		raw, err := hex.DecodeString(m)
+		if err != nil || len(raw) != 32 {
+			return 0
+		}
+		var addr hash.H256
+		copy(addr[:], raw)
+		b := s.BondOf(addr)
+		if b == nil || b.Sign() <= 0 {
+			return 0
+		}
+		if b.BitLen() > 64 {
+			return math.MaxUint64
+		}
+		return b.Uint64()
+	}
+	paused := func(m string) bool {
+		raw, err := hex.DecodeString(m)
+		if err != nil || len(raw) != 32 {
+			return false
+		}
+		var addr hash.H256
+		copy(addr[:], raw)
+		return s.StakePaused(addr)
+	}
+	active := func(m string) bool { return !paused(m) }
+	shares := ComputeReadShares(mothers, primary, bondOf, paused, active, allowance)
+	return allowance, shares, mothers, primary
+}
+
+func readCapTotal(share uint64) uint64 {
+	mult := types.ReadRefillCapMultiple
+	if mult == 0 {
+		return share
+	}
+	if share > math.MaxUint64/mult {
+		return math.MaxUint64
+	}
+	refill := share * mult
+	if refill > math.MaxUint64-share {
+		return math.MaxUint64
+	}
+	return share + refill
+}
+
+// handleReadSettle commits a read-epoch settlement: one debit of the billed
+// process's wallet for all reads served in the epoch, plus credits to Fund,
+// Read Pool, serving mothers (proportional to used), and owner.
+// Authorized by the billed process's canonical primary mother.
+func (s *SCP) handleReadSettle(ctx context.Context, msg types.Message, p *types.Process, signer Signer, slot uint64) (*types.ExecutionLog, error) {
+	if p == nil || p.ID != GenesisTokenID {
+		return nil, fmt.Errorf("scp: readsettle: target %q is not the genesis token", msg.ProcessID)
+	}
+	fields := strings.Fields(string(msg.Data))
+	if len(fields) < 5 || fields[0] != ReadSettleAction {
+		return nil, fmt.Errorf("scp: readsettle: malformed %q", msg.Data)
+	}
+	processID := fields[1]
+	if processID == "" {
+		return nil, fmt.Errorf("scp: readsettle: missing process")
+	}
+	epoch, err := strconv.ParseUint(fields[2], 10, 64)
+	if err != nil || epoch == 0 {
+		return nil, fmt.Errorf("scp: readsettle: malformed epoch %q", fields[2])
+	}
+	total, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil || total == 0 {
+		return nil, fmt.Errorf("scp: readsettle: malformed total %q", fields[3])
+	}
+	pairs, sum, err := parseReadSettlePairs(fields[4:])
+	if err != nil {
+		return nil, err
+	}
+	if sum != total {
+		return nil, fmt.Errorf("scp: readsettle: total %d != sum(pairs) %d", total, sum)
+	}
+	s.mu.RLock()
+	billed, ok := s.processes[processID]
+	if !ok {
+		s.mu.RUnlock()
+		return nil, fmt.Errorf("scp: readsettle: billed process %q not registered", processID)
+	}
+	allowance, shares, mothers, primary := s.readSettleTermsLocked(billed)
+	wallet := ProcWalletHex(billed)
+	owner := hexLower(billed.Owner)
+	canPay := s.procWalletCanPayLocked(billed, total)
+	s.mu.RUnlock()
+	if primary == "" || !strings.EqualFold(hexLower(msg.From), primary) {
+		return nil, fmt.Errorf("scp: readsettle: %x is not the canonical primary mother of %q", msg.From, processID)
+	}
+	// Settlement epoch cannot be in the future.
+	curHeight := s.Height()
+	if curHeight < 0 {
+		curHeight = 0
+	}
+	epochLen := types.ReadEpochLength()
+	if epochLen == 0 {
+		epochLen = types.ReadEpochSlots
+	}
+	currentEpoch := uint64(curHeight)/epochLen + 1
+	if epoch > currentEpoch {
+		return nil, fmt.Errorf("scp: readsettle: epoch %d is in the future (current %d)", epoch, currentEpoch)
+	}
+	if total > allowance {
+		return nil, fmt.Errorf("scp: readsettle: total %d exceeds epoch allowance %d", total, allowance)
+	}
+	member := map[string]bool{}
+	for _, m := range mothers {
+		member[m] = true
+	}
+	for _, pr := range pairs {
+		if !member[pr.mother] {
+			return nil, fmt.Errorf("scp: readsettle: pair mother %q is not a canonical mother of %q", pr.mother, processID)
+		}
+		if pr.used > readCapTotal(shares[pr.mother]) {
+			return nil, fmt.Errorf("scp: readsettle: mother %s used %d exceeds its cap", pr.mother, pr.used)
+		}
+	}
+	if !canPay {
+		return nil, fmt.Errorf("%w: readsettle wallet %s cannot pay %d mHB", types.ErrTankEmpty, wallet, total)
+	}
+	// Rebuild the canonical pair list for the settle instruction.
+	instrPairs := make([]string, 0, len(pairs))
+	for _, pr := range pairs {
+		instrPairs = append(instrPairs, fmt.Sprintf("%s:%d:%x", pr.mother, pr.used, pr.hash))
+	}
+	instr := fmt.Sprintf("%s %s %d %d %s %s %s", ReadSettleAction, processID, epoch, total, wallet, owner, strings.Join(instrPairs, " "))
+	log := &types.ExecutionLog{
+		ProcessID:      p.ID,
+		MsgID:          msg.ID,
+		Inputs:         []byte(settlementAction + " " + instr),
+		Outputs:        []byte("ok " + settlementAction + " " + instr),
+		Children:       0,
+		StorageTerm:    p.StorageTerm,
+		MotherTarget:   p.MotherTarget,
+		Priority:       msg.Priority,
+		Slot:           slot,
+		Fee:            0,
 		Owner:          p.Owner,
 		Sender:         msg.From,
 		ExecutorID:     signer.Address(),
@@ -551,7 +789,7 @@ func (s *SCP) applyRemoteSettlementLocked(log *types.ExecutionLog, alreadyPublis
 // (applyRemoteSettlementLocked) and rebuild replay (replaySettlementLocked),
 // so the arithmetic cannot drift between paths. The application order
 // mirrors settleFee then settlePayments exactly (debits, then Fund, Read
-// Pool, claim payout, executor, children, owner), including their zero-value
+// Pool, executor, children, owner), including their zero-value
 // write behavior, so final balances match the pre-fold semantics bit for
 // bit. Caller must hold s.mu.
 func (s *SCP) applySettlementMutationLocked(log *types.ExecutionLog) error {
@@ -564,7 +802,7 @@ func (s *SCP) applySettlementMutationLocked(log *types.ExecutionLog) error {
 	}
 	s.chainRootDirty = true // the mutation lands in hb state, whose root derives from its sequence
 	switch fields[1] {
-	case "fee", "claim":
+	case "fee":
 		return s.applyFeeSettlementLocked(fields, log.Slot)
 	case "spawn":
 		return s.applySpawnSettlementLocked(fields, log.Slot)
@@ -572,12 +810,14 @@ func (s *SCP) applySettlementMutationLocked(log *types.ExecutionLog) error {
 		return s.applyTopupSettlementLocked(fields)
 	case "bill":
 		return s.applyBillSettlementLocked(fields)
+	case "readsettle":
+		return s.applyReadSettleSettlementLocked(fields)
 	default:
 		return fmt.Errorf("scp: settle: unknown kind %q", fields[1])
 	}
 }
 
-// applyFeeSettlementLocked applies a fee (or gateway-claim) settlement.
+// applyFeeSettlementLocked applies a fee settlement.
 func (s *SCP) applyFeeSettlementLocked(fields []string, settleSlot uint64) error {
 	if len(fields) < 9 {
 		return fmt.Errorf("scp: settle: malformed fee instruction %q", strings.Join(fields, " "))
@@ -587,18 +827,13 @@ func (s *SCP) applyFeeSettlementLocked(fields []string, settleSlot uint64) error
 	if err != nil {
 		return fmt.Errorf("scp: settle: malformed fee %q", fields[3])
 	}
-	// A gateway claim is fee-free (its payout is the whole instruction): the
-	// fee split credits nothing, but the claim payout below must still run.
-	if fee == 0 && fields[1] != "claim" {
+	if fee == 0 {
 		return fmt.Errorf("scp: settle: malformed fee %q", fields[3])
 	}
 	sender, wallet, executor, owner := fields[4], fields[5], fields[6], fields[7]
 	verdict := fields[8]
 	// Debits — settleFee's per-mode order and zero-value writes verbatim.
-	// A zero fee (fee-free gateway claim) has nothing to debit or split.
 	switch {
-	case fee == 0:
-		// nothing to charge
 	case mode == "sender":
 		if !s.hbDebitAddr(sender, fee) {
 			return fmt.Errorf("%w: settle sender %s cannot pay %d mHB", types.ErrInsufficientSenderBalance, sender, fee)
@@ -640,52 +875,12 @@ func (s *SCP) applyFeeSettlementLocked(fields []string, settleSlot uint64) error
 		return nil
 	}
 	children := fields[9:]
-	isClaim := fields[1] == "claim"
-	if isClaim {
-		if len(fields) < 11 {
-			return fmt.Errorf("scp: settle: malformed claim instruction %q", strings.Join(fields, " "))
-		}
-		children = nil // a gateway claim has no child verifiers
-	}
 	split := econ.SplitPayment(fee, len(children))
 	if err := credit(hexLower(FundWallet), split.Fund); err != nil {
 		return err
 	}
 	if err := credit(hexLower(ReadPoolWallet), split.GatewayPool); err != nil {
 		return err
-	}
-	// Gateway pool mirror (SDD §21.6): the gateway-state `gw:pool` key is
-	// topped up HERE, at the settle log's position in hb's sequence, so
-	// every applier of the settle log performs the same relative write.
-	// Before this move the top-up ran at the PARENT's commit/apply, whose
-	// position varies by node (arrival order) and which is skipped entirely
-	// on a node where the gateway process is not registered yet — the live
-	// 4-node split this closes (n1/n3 gw:pool 7507968750000000 vs n2/n4
-	// 7347656250000000, while the Read Pool WALLET balance was identical
-	// everywhere: hb converged, its mirror did not). The wallet credit
-	// above and the state mirror hereby land at the same sequence point,
-	// which is what "in lockstep" is supposed to mean.
-	if split.GatewayPool > 0 {
-		if err := s.settleGatewayPoolTopUp(settleSlot, split.GatewayPool); err != nil {
-			return err
-		}
-	}
-	// Gateway claim payout (SDD §22): pool → claimant, exactly the pre-fold
-	// settlePayments block.
-	if isClaim {
-		claimAmt, err := strconv.ParseUint(fields[9], 10, 64)
-		if err != nil {
-			return fmt.Errorf("scp: settle: malformed claim amount %q", fields[9])
-		}
-		claimAddr := fields[10]
-		if claimAmt > 0 && claimAddr != "-" {
-			if !s.hbDebitAddr(hexLower(ReadPoolWallet), claimAmt) {
-				return fmt.Errorf("scp: settle: read pool wallet insufficient for claim %d mHB", claimAmt)
-			}
-			if err := credit(claimAddr, claimAmt); err != nil {
-				return err
-			}
-		}
 	}
 	if err := credit(executor, split.ExecutorShare); err != nil {
 		return err
@@ -745,14 +940,6 @@ func (s *SCP) applySpawnSettlementLocked(fields []string, settleSlot uint64) err
 	if err := credit(hexLower(ReadPoolWallet), split.GatewayPool); err != nil {
 		return err
 	}
-	// Gateway pool mirror: same sequence-point rule as applyFeeSettlementLocked
-	// — the spawn's top-up belongs to the settle log, not to the parent
-	// spawn log's local commit/apply (see the note there).
-	if split.GatewayPool > 0 {
-		if err := s.settleGatewayPoolTopUp(settleSlot, split.GatewayPool); err != nil {
-			return err
-		}
-	}
 	if err := credit(executor, split.ExecutorShare); err != nil {
 		return err
 	}
@@ -799,6 +986,127 @@ func (s *SCP) applyBillSettlementLocked(fields []string) error {
 	}
 	if !s.hbDebitAddr(wallet, amount) {
 		return fmt.Errorf("%w: bill wallet %s cannot pay %d mHB", types.ErrTankEmpty, wallet, amount)
+	}
+	return nil
+}
+
+// applyReadSettleSettlementLocked applies a read-epoch settlement: debits the
+// billed process wallet once and credits Fund, Read Pool, serving mothers
+// (executor share proportional to used), and the owner (dev share). The
+// settled markers are written in the same atomic hb diff. Validation here is
+// structural and monotonic (every applier derives the same result from the
+// signed log alone).
+func (s *SCP) applyReadSettleSettlementLocked(fields []string) error {
+	// fields: settle readsettle <process> <epoch> <total> <wallet> <owner> <m:used:hash>...
+	if len(fields) < 8 {
+		return fmt.Errorf("scp: settle: malformed readsettle instruction %q", strings.Join(fields, " "))
+	}
+	processID := fields[2]
+	if processID == "" {
+		return fmt.Errorf("scp: settle: readsettle missing process")
+	}
+	epoch, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil || epoch == 0 {
+		return fmt.Errorf("scp: settle: malformed readsettle epoch %q", fields[3])
+	}
+	total, err := strconv.ParseUint(fields[4], 10, 64)
+	if err != nil || total == 0 {
+		return fmt.Errorf("scp: settle: malformed readsettle total %q", fields[4])
+	}
+	wallet, ok := canonicalHex32(fields[5])
+	if !ok {
+		return fmt.Errorf("scp: settle: malformed readsettle wallet %q", fields[5])
+	}
+	owner, ok := canonicalHex32(fields[6])
+	if !ok {
+		return fmt.Errorf("scp: settle: malformed readsettle owner %q", fields[6])
+	}
+	pairs, sum, err := parseReadSettlePairs(fields[7:])
+	if err != nil {
+		return err
+	}
+	if sum != total {
+		return fmt.Errorf("scp: settle: readsettle total %d != sum(pairs) %d", total, sum)
+	}
+	s.hbMu.Lock()
+	defer s.hbMu.Unlock()
+	if !s.hbLedgerExists() {
+		return fmt.Errorf("scp: settle: readsettle without an hb ledger")
+	}
+	// Monotonic epoch and replay protection.
+	prevEpochKey := "readsettled:" + processID
+	if raw, ok := s.st.GetKey(GenesisTokenID, prevEpochKey); ok {
+		prev, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil || epoch <= prev {
+			return fmt.Errorf("scp: settle: readsettle epoch %d is not after settled epoch %s", epoch, strings.TrimSpace(string(raw)))
+		}
+	}
+	markerKey := fmt.Sprintf("readsettled:%s:%d", processID, epoch)
+	if _, exists := s.st.GetKey(GenesisTokenID, markerKey); exists {
+		return fmt.Errorf("scp: settle: duplicate readsettle for %s epoch %d", processID, epoch)
+	}
+	// Build the complete balance diff before writing anything: fail closed.
+	balances := map[string]*big.Int{}
+	load := func(addrHex string) *big.Int {
+		if b, ok := balances[addrHex]; ok {
+			return b
+		}
+		b := s.hbBalanceHex(addrHex)
+		balances[addrHex] = b
+		return b
+	}
+	credit := func(addrHex string, amt uint64) {
+		if amt == 0 {
+			return
+		}
+		b := load(addrHex)
+		b.Add(b, new(big.Int).SetUint64(amt))
+	}
+	walletBal := load(wallet)
+	want := new(big.Int).SetUint64(total)
+	if walletBal.Cmp(want) < 0 {
+		return fmt.Errorf("%w: readsettle wallet %s cannot pay %d mHB", types.ErrTankEmpty, wallet, total)
+	}
+	walletBal.Sub(walletBal, want)
+	split := econ.SplitPayment(total, 0)
+	credit(hexLower(FundWallet), split.Fund)
+	credit(hexLower(ReadPoolWallet), split.GatewayPool)
+	credit(owner, split.DevShare)
+	// Distribute executor share across serving mothers with overflow-safe
+	// big.Int arithmetic; the deterministic remainder goes to the last pair.
+	execTotal := new(big.Int).SetUint64(split.ExecutorShare)
+	totalUsed := new(big.Int).SetUint64(sum)
+	remaining := new(big.Int).Set(execTotal)
+	var creditedSum = new(big.Int).SetUint64(split.Fund)
+	creditedSum.Add(creditedSum, new(big.Int).SetUint64(split.GatewayPool))
+	creditedSum.Add(creditedSum, new(big.Int).SetUint64(split.DevShare))
+	for i, pr := range pairs {
+		var share *big.Int
+		if i == len(pairs)-1 {
+			share = new(big.Int).Set(remaining)
+		} else {
+			share = new(big.Int).Mul(execTotal, new(big.Int).SetUint64(pr.used))
+			share.Quo(share, totalUsed)
+			remaining.Sub(remaining, share)
+		}
+		u := share.Uint64()
+		credit(pr.mother, u)
+		creditedSum.Add(creditedSum, share)
+	}
+	if creditedSum.Cmp(want) != 0 {
+		return fmt.Errorf("scp: settle: readsettle conservation failed (credits %s != debit %d)", creditedSum.String(), total)
+	}
+	diff := map[string][]byte{}
+	for addr, b := range balances {
+		if addr == "" {
+			continue
+		}
+		diff["bal:"+addr] = []byte(b.String())
+	}
+	diff[markerKey] = []byte("1")
+	diff[prevEpochKey] = []byte(strconv.FormatUint(epoch, 10))
+	if !s.applyHBDiff(diff) {
+		return fmt.Errorf("scp: settle: readsettle hb diff failed")
 	}
 	return nil
 }

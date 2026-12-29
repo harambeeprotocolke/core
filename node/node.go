@@ -120,9 +120,6 @@ type Node struct {
 	// publicURL is how this node is reached from the internet (see
 	// Options.PublicURL). Exposed via /api/v1/stats and startup logs.
 	publicURL string
-	// rewardMultiplier scales this node's reported rewards (1.0 = full).
-	// Reduced for datacenter IPs to discourage VPS farming.
-	rewardMultiplier float64
 	// Keys is the node's secp256k1 ECDSA identity (mother/executor key).
 	Keys *keys.KeyPair
 	// Engine is the SCP consensus engine.
@@ -366,6 +363,14 @@ type Node struct {
 	// reference) and must never probe the checkpoint store per request.
 	readSlotMu sync.Mutex
 	readSlots  map[string]uint64
+	// Read-epoch accounting is node-local and persisted in the node store.
+	// readMu guards readStates, readReports, and the per-epoch flight maps.
+	readMu           sync.Mutex
+	readStates       map[string]map[uint64]*nodeReadState
+	readReports      map[string]map[uint64]map[string]*types.ReadStatement
+	readRefillFlight map[string]bool
+	readSettleFlight map[string]bool
+	readReportFlight map[string]bool
 	// lastCkp tracks the last per-process slot checkpointed, so the commit
 	// hook does not re-create at the same boundary.
 	lastCkp map[string]uint64
@@ -959,24 +964,6 @@ func New(id string, kp *keys.KeyPair, opts Options) (*Node, error) {
 		batchSchedules:     map[string]BatchSchedule{},
 		NodeStatsMethods:   NewNodeStatsMethods(),
 	}
-	// Reward multiplier: reduce reported rewards for datacenter (VPS) IPs to
-	// discourage farming. Configurable via HB_DATACENTER_REWARD_MULT (default
-	// 0.5). Duplicate-IP detection is registry-side and applied to gateway
-	// rewards separately.
-	n.rewardMultiplier = 1.0
-	ip := network.NodeIP(n.Address())
-	if ip == "" {
-		ip = network.NodeIP(n.publicURL)
-	}
-	if ip != "" && network.IsDatacenterIP(ip) {
-		mult := 0.5
-		if v := strings.TrimSpace(os.Getenv("HB_DATACENTER_REWARD_MULT")); v != "" {
-			if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
-				mult = f
-			}
-		}
-		n.rewardMultiplier = mult
-	}
 	// Detect GPU capabilities at startup.
 	n.gpuCaps = gpu.GetDetector().Detect()
 	// The transport's gossip dials ride the same per-node firewall as every
@@ -1189,6 +1176,17 @@ func New(id string, kp *keys.KeyPair, opts Options) (*Node, error) {
 		// explorer process as a signed `index` message, so the chain index
 		// converges mesh-wide as chain facts (see indexExplorer).
 		n.indexExplorer(l)
+		// Node-local read-epoch accounting: readsettle commits mark the epoch
+		// settled, and the global-height clock drives reporting/settlement.
+		n.onReadEpochCommit(l)
+		n.tickReadEpochs()
+	}
+	// Remote apply hook: non-primary mothers do not execute the log locally
+	// but must still drive read-epoch reporting when they apply it from
+	// gossip or pull-sync.
+	engine.RemoteCommitHook = func(l *types.ExecutionLog) {
+		n.onReadEpochCommit(l)
+		n.tickReadEpochs()
 	}
 	// Re-queue the async inter-process emissions of already-committed logs
 	// (SDD §17): a dispatch interrupted by a crash resumes after restart —
@@ -1250,13 +1248,16 @@ func New(id string, kp *keys.KeyPair, opts Options) (*Node, error) {
 	// cannot be granted twice across the set (§18.54).
 	transport.HandleFuncRead("/grant", n.handleGrantQuery)
 	transport.HandleFuncRead("/mempool/pending", n.handleMempoolPending)
-	// KNOWN peer, not mother-of-process: a node that derives a process as a
-	// NON-mother still accepts a client's transaction and must be able to hand
-	// it to the mother that executes (TestHandoffQuotes… asserts exactly this).
-	// The entries are revalidated at the receiver, so the relay grants the
-	// caller nothing. Making this mother-only requires removing non-mother
-	// admission first (progress.md §18.40 addendum).
+	// /mempool/transfer is a write path: only the process's primary mother
+	// accepts pending messages. Every other node refuses with 421 not_primary
+	// (inside the handler, after the signed peer gate).
 	transport.HandleFunc("/mempool/transfer", n.peerGate(n.handleMempoolTransfer))
+	// Node-local read accounting: mothers push signed epoch statements and
+	// refill requests to the primary, and peers pull audit data read-only.
+	transport.HandleFunc("/read/report", n.peerGate(n.handleReadReportHTTP))
+	transport.HandleFunc("/read/refill", n.peerGate(n.handleReadRefillHTTP))
+	transport.HandleFuncRead("/audit/statement", n.handleAuditStatement)
+	transport.HandleFuncRead("/audit/receipts", n.handleAuditReceipts)
 	transport.HandleFunc("/shutdown", n.handleShutdown)
 	transport.HandleFuncRead("/tx/status", n.handleTxStatus)
 	// Node-level name pricing (SDD §21): this node's quote for an HNS
@@ -1494,6 +1495,38 @@ func (e *NotPrimaryError) Error() string {
 
 // Is lets errors.Is(err, ErrNotPrimary) match the typed form.
 func (e *NotPrimaryError) Is(target error) bool { return target == ErrNotPrimary }
+func (e *NotPrimaryError) PrimaryInfo() (string, string, string, string, string, string) {
+	return e.ProcessID, e.Primary, e.PrimaryID, e.PrimaryURL, e.SelfID, e.SelfURL
+}
+
+// NotMotherError is returned when a node that is not one of a process's
+// mothers is asked to serve a read of that process. Reads are mother-only:
+// non-mothers never forward them, they refuse immediately with the process's
+// actual mother route so the client can retarget directly.
+type NotMotherError struct {
+	Route types.ReadRoute
+}
+
+func (e *NotMotherError) Error() string {
+	target := e.Route.PrimaryID
+	if target == "" {
+		target = e.Route.Primary
+	}
+	if target == "" {
+		target = "a mother"
+	}
+	if e.Route.PrimaryURL != "" {
+		target = fmt.Sprintf("%s (%s)", target, e.Route.PrimaryURL)
+	}
+	return fmt.Sprintf("%v: process %q is served by mother %s; read there", ErrNotMother, e.Route.ProcessID, target)
+}
+
+// Is lets errors.Is(err, ErrNotMother) match the typed form.
+func (e *NotMotherError) Is(target error) bool { return target == ErrNotMother }
+
+// Routing exposes the machine-readable mother route to the access layer
+// without importing the node package (structural interface).
+func (e *NotMotherError) Routing() types.ReadRoute { return e.Route }
 
 // requestRecord binds a client idempotency key to the message it admitted.
 type requestRecord struct {
@@ -1816,12 +1849,14 @@ func (n *Node) handleMempoolPending(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleMempoolTransfer receives pending transactions from the acting
-// mother's forwarders and enqueues them in this node's mempool. Entries that
-// fail LOCAL admission (Validate) are NOT enqueued; their payload indices are
-// echoed back in "rejected" so the sender drops only what this node actually
-// holds and keeps the rest pending. Silent acceptance-then-drop would lose
-// the transaction mesh-wide: a just-emitted IPC message's parent log may not
-// have gossiped here yet (ErrBadIPC), but it will have by the next drain
+// primary mother's hand-off sender and enqueues them in this node's mempool.
+// Writes are primary-only: a non-primary node (including a secondary mother)
+// refuses immediately with 421 not_primary and the primary's route. Entries
+// that fail LOCAL admission (Validate) are NOT enqueued; their payload indices
+// are echoed back in "rejected" so the sender drops only what this node
+// actually holds and keeps the rest pending. Silent acceptance-then-drop would
+// lose the transaction mesh-wide: a just-emitted IPC message's parent log may
+// not have gossiped here yet (ErrBadIPC), but it will have by the next drain
 // tick — the sender must keep it queued, not assume it transferred.
 func (n *Node) handleMempoolTransfer(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -1837,6 +1872,22 @@ func (n *Node) handleMempoolTransfer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if payload.ProcessID == "" {
+		http.Error(w, "missing process_id", http.StatusBadRequest)
+		return
+	}
+	// Only the process's primary mother owns its writes/messages. Every other
+	// node — non-mother or secondary mother — refuses immediately with the
+	// primary route so the sender retargets directly.
+	if err := n.requirePrimary(payload.ProcessID); err != nil {
+		var np *NotPrimaryError
+		if errors.As(err, &np) {
+			writeNotPrimary(w, np)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	var received int
 	var rejected []int
 	resolved := map[int]string{}
@@ -1847,6 +1898,13 @@ func (n *Node) handleMempoolTransfer(w http.ResponseWriter, r *http.Request) {
 	// the accepted price by retrying (it would keep offering the same one).
 	required := map[int]uint64{}
 	for i, e := range payload.Entries {
+		// The envelope's process_id is a scope claim, not a hint: an entry
+		// for any other process is refused, never admitted under the wrong
+		// scope.
+		if e.Msg.ProcessID != payload.ProcessID {
+			rejected = append(rejected, i)
+			continue
+		}
 		rid := payload.RequestIDs[hex.EncodeToString(e.Msg.ID[:])]
 		// A client retry may have reached the primary directly while this
 		// node was handing off its own copy of the same logical submission.
@@ -3906,7 +3964,7 @@ func (n *Node) SpawnProcessPinned(id, module string, children uint8, mothers []s
 }
 
 // ExecuteGateway runs a gateway-registry message (register / heartbeat /
-// report-usage / claim / topup-pool) as a SYSTEM message committed through
+// report-usage) as a SYSTEM message committed through
 // the FULL SCP pipeline: signed by this node's key (no external wallet
 // signature — phone gateways are infrastructure, not user txs), fee-free
 // (the engine derives a zero fee for the gateway process: heartbeats and
@@ -3922,15 +3980,17 @@ func (n *Node) SpawnProcessPinned(id, module string, children uint8, mothers []s
 // no gossip — leaves registrations and heartbeats on only the node that
 // received the HTTP call: every other node's read routing never saw the
 // phone and silently fell back to node-serving, and all records evaporated
-// on restart (RebuildFromLedger had nothing to rebuild from). The
-// claim-payout rule lives in the commit path (SDD §22), so claims through
-// the pipeline pay out identically on every node.
+// on restart (RebuildFromLedger had nothing to rebuild from).
 func (n *Node) ExecuteGateway(data string) (string, error) {
+	// Writes are primary-only: the gateway process has exactly one writer.
+	if err := n.requirePrimary(gatewayProcessID); err != nil {
+		return "", err
+	}
 	// Strictly-increasing, time-derived nonce. The message ID hashes
 	// (from, process, action, data, nonce, ...) WITHOUT a timestamp, and the
 	// engine rejects IDs that were already committed. A plain in-memory
 	// counter resets on restart, so repeated payloads ("heartbeat <addr>",
-	// "claim <addr>") would hash to an ID the chain already holds —
+	// "report-usage <addr> …") would hash to an ID the chain already holds —
 	// "scp: message ... already committed", and the phone's heartbeats
 	// silently stop landing. Basing the nonce on the wall clock (never lower
 	// than the last one used) keeps IDs unique across restarts; no gapless/
@@ -4970,6 +5030,135 @@ func (n *Node) motherURL(entry string) string {
 	return n.resolveMotherEntry(entry)
 }
 
+// ReadRoute returns the process's read-routing detail: its designated primary
+// first, then every other mother, with canonical node IDs and dialable URLs.
+// ok is false for an unknown process. It is the shared source of truth for
+// 421 not_mother refusals, so every endpoint reports the same mother set.
+func (n *Node) ReadRoute(processID string) (types.ReadRoute, bool) {
+	p, ok := n.Engine.GetProcess(processID)
+	if !ok {
+		return types.ReadRoute{}, false
+	}
+	// Heal a missing primary stamp exactly as the write gate does, then
+	// re-read so the mother set and primary describe the same record.
+	if p.PrimaryMother == "" {
+		n.Engine.EnsurePrimaryMother(processID)
+		if healed, ok := n.Engine.GetProcess(processID); ok {
+			p = healed
+		}
+	}
+	primary := p.PrimaryMother
+	if primary == "" && len(p.Mothers) > 0 {
+		primary = p.Mothers[0]
+	}
+	route := types.ReadRoute{
+		ProcessID: processID,
+		Primary:   primary,
+		SelfID:    n.nodeID,
+		SelfURL:   n.selfURL(),
+	}
+	entries := make([]string, 0, len(p.Mothers)+1)
+	if primary != "" {
+		entries = append(entries, primary)
+	}
+	for _, m := range p.Mothers {
+		if m == "" || m == primary {
+			continue
+		}
+		entries = append(entries, m)
+	}
+	seen := map[string]struct{}{}
+	for _, entry := range entries {
+		if entry == "" {
+			continue
+		}
+		key, _ := n.canonicalMother(entry)
+		id := key
+		if id == "" {
+			id = entry
+		}
+		u := strings.TrimRight(n.motherURL(entry), "/")
+		dedupe := id
+		if dedupe == "" {
+			dedupe = u
+		}
+		if _, dup := seen[dedupe]; dup {
+			continue
+		}
+		seen[dedupe] = struct{}{}
+		isPrimary := len(route.Mothers) == 0
+		if isPrimary {
+			route.PrimaryID = id
+			route.PrimaryURL = u
+			route.NodeID = id
+		}
+		route.Mothers = append(route.Mothers, types.MotherEndpoint{
+			NodeID:  id,
+			URL:     u,
+			Primary: isPrimary,
+		})
+	}
+	if route.NodeID == "" {
+		route.NodeID = route.Primary
+	}
+	return route, true
+}
+
+// notMotherError builds the typed read refusal for a known process this node
+// does not replicate.
+func (n *Node) notMotherError(processID string) *NotMotherError {
+	route, _ := n.ReadRoute(processID)
+	return &NotMotherError{Route: route}
+}
+
+// readGateError returns nil when this node may serve a read for processID (or
+// the process is unknown, which the engine answers as not-found), and a typed
+// NotMotherError otherwise. Non-mothers never forward.
+func (n *Node) readGateError(processID string) error {
+	if _, ok := n.Engine.GetProcess(processID); !ok {
+		return nil
+	}
+	if n.readIsLocal(processID) {
+		return nil
+	}
+	return n.notMotherError(processID)
+}
+
+// writeNotMother writes the 421 routing refusal for node-level read handlers.
+func writeNotMother(w http.ResponseWriter, err *NotMotherError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusMisdirectedRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":       "not_mother",
+		"message":     err.Error(),
+		"process":     err.Route.ProcessID,
+		"node_id":     err.Route.NodeID,
+		"primary":     err.Route.Primary,
+		"primary_id":  err.Route.PrimaryID,
+		"primary_url": err.Route.PrimaryURL,
+		"mothers":     err.Route.Mothers,
+		"self":        err.Route.SelfID,
+		"self_url":    err.Route.SelfURL,
+	})
+}
+
+// writeNotPrimary writes the 421 routing refusal for node-level write
+// handlers (nodeID and dialable URL of the primary, plus this node's id).
+func writeNotPrimary(w http.ResponseWriter, err *NotPrimaryError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusMisdirectedRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":       "not_primary",
+		"message":     err.Error(),
+		"process":     err.ProcessID,
+		"primary":     err.Primary,
+		"primary_id":  err.PrimaryID,
+		"primary_url": err.PrimaryURL,
+		"self":        err.SelfID,
+		"self_url":    err.SelfURL,
+	})
+}
+
 // requirePrimary is the write-ingress single-writer gate: a process's
 // transaction is signed and admitted ONLY by its primary mother. Any other
 // node returns NotPrimaryError carrying the primary's identity and dialable
@@ -5011,14 +5200,6 @@ func (n *Node) requirePrimary(processID string) error {
 		SelfID:     selfID,
 		SelfURL:    n.selfURL(),
 	}
-}
-
-// PrimaryInfo exposes the routing detail in a shape the access layer can read
-// without importing this package (it defines a matching structural
-// interface). The order is: process, raw primary, primary id, primary url,
-// self id, self url.
-func (e *NotPrimaryError) PrimaryInfo() (string, string, string, string, string, string) {
-	return e.ProcessID, e.Primary, e.PrimaryID, e.PrimaryURL, e.SelfID, e.SelfURL
 }
 
 // requestKey scopes a client idempotency key to its process.
@@ -5408,6 +5589,11 @@ func (n *Node) validateCompute(msg types.Message, fee uint64) error {
 	if scp.IsBillRequest(msg) {
 		return nil
 	}
+	// Read settlements are node-signed, fee-free engine actions authorized
+	// by the billed process's primary mother inside the engine.
+	if scp.IsReadSettleRequest(msg) {
+		return nil
+	}
 	p, ok := n.Engine.GetProcess(msg.ProcessID)
 	if !ok {
 		return mempool.ErrUnknownProcess // defensive: validateMessage already checks this
@@ -5455,6 +5641,11 @@ func (n *Node) validateMessage(msg types.Message, fee uint64) error {
 	// by design, admitted only from a mother of the billed process.
 	if scp.IsBillRequest(msg) {
 		return n.validateBill(msg)
+	}
+	// Read settlements are fee-free engine actions (one per process/epoch,
+	// submitted by the primary mother); the engine validates them.
+	if scp.IsReadSettleRequest(msg) {
+		return nil
 	}
 	// The fee floor: the message must carry at least the minimum fee.
 	if fee < MinMessageFee {
@@ -5544,8 +5735,12 @@ func (n *Node) validateBill(msg types.Message) error {
 	if !ok {
 		return fmt.Errorf("%w: billed process %q is not registered", mempool.ErrMalformedData, fields[1])
 	}
-	if !scp.MotherContainsAddr(mothers, msg.From) {
-		return fmt.Errorf("%w: sender %x is not a mother of %q", mempool.ErrMalformedData, msg.From, fields[1])
+	canonical := make([]string, 0, len(mothers))
+	for _, m := range mothers {
+		canonical = append(canonical, n.readMotherKey(m))
+	}
+	if !scp.MotherContainsAddr(canonical, msg.From) {
+		return fmt.Errorf("%w: sender %x is not a canonical mother of %q", mempool.ErrMalformedData, msg.From, fields[1])
 	}
 	// Affordability, where visible: a wallet that cannot cover the charge is
 	// a dev error at the door (no mempool entry, no slot, no burn) — the
@@ -6924,11 +7119,11 @@ func (n *Node) vaultDeposit(selfHex string) (*big.Int, error) {
 	// Forward to the primary so a funded node can see its own deposit before
 	// it is ever a mother (the fresh-node bootstrap).
 	if !n.readsLedgerLocally(scp.StakeVaultID) {
-		resp, err := n.Read(lite.ReadRequest{Process: scp.StakeVaultID, Key: key})
+		value, _, _, _, err := n.forwardStateProof(scp.StakeVaultID, key)
 		if err != nil {
 			return nil, fmt.Errorf("read vault %s at primary: %w", key, err)
 		}
-		return parseDecimalAmount(key, resp.Value)
+		return parseDecimalAmount(key, value)
 	}
 	st, ok := n.Engine.State(scp.StakeVaultID)
 	if !ok {
@@ -6951,11 +7146,11 @@ func (n *Node) hbBalance(addr hash.H256) (*big.Int, error) {
 		return n.Engine.HBBalance(addr), nil
 	}
 	key := "bal:" + hex.EncodeToString(addr[:])
-	resp, err := n.Read(lite.ReadRequest{Process: scp.GenesisTokenID, Key: key})
+	value, _, _, _, err := n.forwardStateProof(scp.GenesisTokenID, key)
 	if err != nil {
 		return nil, fmt.Errorf("read hb %s at primary: %w", key, err)
 	}
-	return parseDecimalAmount(key, resp.Value)
+	return parseDecimalAmount(key, value)
 }
 
 // autoBondBond returns the node's stake-vault bond, through the primary when
@@ -6965,11 +7160,11 @@ func (n *Node) autoBondBond(addr hash.H256) (*big.Int, error) {
 		return n.Engine.BondOf(addr), nil
 	}
 	key := "bond:" + hex.EncodeToString(addr[:])
-	resp, err := n.Read(lite.ReadRequest{Process: scp.StakeVaultID, Key: key})
+	value, _, _, _, err := n.forwardStateProof(scp.StakeVaultID, key)
 	if err != nil {
 		return nil, fmt.Errorf("read vault %s at primary: %w", key, err)
 	}
-	return parseDecimalAmount(key, resp.Value)
+	return parseDecimalAmount(key, value)
 }
 
 // readsLedgerLocally reports whether this node's copy of processID is the
@@ -6992,6 +7187,70 @@ func (n *Node) readsLedgerLocally(processID string) bool {
 		return n.isSelfMotherEntry(p.Mothers[0])
 	}
 	return n.ServesLocalReads(processID)
+}
+
+// primaryMotherURL resolves the forwarding target for a bootstrap read: the
+// pinned primary first, the remaining mothers as fallback, skipping this node
+// itself. Empty when nothing resolves.
+func (n *Node) primaryMotherURL(processID string) string {
+	p, ok := n.Engine.GetProcess(processID)
+	if !ok {
+		return ""
+	}
+	entries := make([]string, 0, len(p.Mothers)+1)
+	if p.PrimaryMother != "" {
+		entries = append(entries, p.PrimaryMother)
+	}
+	for _, m := range p.Mothers {
+		if m != p.PrimaryMother {
+			entries = append(entries, m)
+		}
+	}
+	for _, e := range entries {
+		if e == "" || n.isSelfMotherEntry(e) {
+			continue
+		}
+		if u := n.resolveMotherEntry(e); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+// forwardStateProof relays an internal proof-carrying state read to the
+// primary mother. Used only for node-local bootstrap reads (auto-bond must see
+// its funding and vault credit before it is a mother); client-facing reads on
+// a non-mother still refuse with 421 and never forward.
+func (n *Node) forwardStateProof(processID, key string) ([]byte, smt.Proof, hash.H256, int64, error) {
+	target := n.primaryMotherURL(processID)
+	if target == "" {
+		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: no route to a mother of %q (not a replica)", processID)
+	}
+	reqURL := target + "/stateproof?process=" + url.QueryEscape(processID) + "&key=" + url.QueryEscape(key)
+	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, smt.Proof{}, hash.H256{}, 0, err
+	}
+	resp, err := n.dial(req)
+	if err != nil {
+		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s to %s: %w", processID, key, target, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s to %s: status %d: %s",
+			processID, key, target, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out struct {
+		Value  []byte    `json:"value"`
+		Proof  smt.Proof `json:"proof"`
+		Root   hash.H256 `json:"root"`
+		Height int64     `json:"height"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s decode: %w", processID, key, err)
+	}
+	return out.Value, out.Proof, out.Root, out.Height, nil
 }
 
 // parseDecimalAmount decodes a decimal ledger value; an absent key is zero.
@@ -10406,17 +10665,22 @@ func (n *Node) handleReadOnly(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing process_id", http.StatusBadRequest)
 		return
 	}
-	// Decision D1 (docs/genesis-sync-registry-only.md): a read for a process
-	// this node does not replicate forwards ONE hop to the process's primary
-	// mother, so the client API stays uniform. An unknown process keeps the
-	// engine's own "process not found" answer; a known-but-not-local one is
-	// never answered from local state (a registry-only placeholder or a
-	// non-mother's stale spawn-flood state would both lie).
-	if n.shouldForwardRead(msg.ProcessID) {
-		if n.forwardRead(w, r, msg) {
+	// Reads are mother-only. A non-mother never executes or forwards a read;
+	// it returns the process's mother route so the client retargets directly.
+	// An unknown process keeps the engine's own "process not found" answer.
+	if err := n.readGateError(msg.ProcessID); err != nil {
+		var nm *NotMotherError
+		if errors.As(err, &nm) {
+			writeNotMother(w, nm)
 			return
 		}
-		http.Error(w, "not a replica: no route to a mother of "+msg.ProcessID, http.StatusServiceUnavailable)
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	// A read that arrives flagged as forwarded is still only served if this
+	// node is a mother; there is no second hop (and no forwarding at all).
+	if r.URL.Query().Get("forwarded") == "1" {
+		http.Error(w, "not a replica: forwarded reads are not accepted", http.StatusServiceUnavailable)
 		return
 	}
 	res, err := n.Engine.ReadOnly(msg)
@@ -10428,58 +10692,39 @@ func (n *Node) handleReadOnly(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
-// shouldForwardRead reports whether a read for the process must go to a
-// mother instead of being answered locally: the process is known (a really
-// unknown one falls through to the engine's not-found), chain-derived, and
-// this node is not one of its mothers.
-func (n *Node) shouldForwardRead(processID string) bool {
-	if _, ok := n.Engine.GetProcess(processID); !ok {
-		return false
-	}
-	return !n.readIsLocal(processID)
-}
-
 // replicaScope reports whether processID is IN this node's replica scope:
-// locally configured (tests, founding — this node IS the authority) or
-// named in the process's mother set. This is THE scope predicate of the
-// registry-only design (docs/genesis-sync-registry-only.md, INV-CONV): a
-// process's logs and state are scoped to that process's mothers, so only a
-// node in replica scope may PULL (gap healer, mother-notify catch-up,
-// provisioning). A registry-only placeholder whose set names this node a
-// mother still passes on purpose — the pull is exactly how a fresh mother
-// upgrades the placeholder to a real replica (the spawn log carries the
-// initial state the registry omits). A chain-derived record whose mothers
-// are elsewhere does NOT pass: whichever stale copy it holds, it is not a
-// writer and must never converge (reads forward one hop, D1).
+// this node is one of the process's designated mothers. An explicit mother
+// set is authoritative: a node not named in it is out of scope even if it
+// holds a local registry record. Without an explicit set, defer to the
+// engine's ring derivation (ring-less engines treat every node as a mother).
+// This is THE scope predicate of the registry-only design
+// (docs/genesis-sync-registry-only.md, INV-CONV): a process's logs and state
+// are scoped to that process's mothers, so only a node in replica scope may
+// PULL or serve reads. A registry-only placeholder whose set names this node
+// a mother still passes on purpose — the pull is exactly how a fresh mother
+// upgrades the placeholder to a real replica.
 func (n *Node) replicaScope(processID string) bool {
 	p, ok := n.Engine.GetProcess(processID)
 	if !ok {
 		return false
 	}
-	if !n.Engine.ChainDerived(processID) {
-		return true // locally configured: this node IS the authority
-	}
-	for _, m := range p.Mothers {
-		if n.isSelfMotherEntry(m) {
-			return true
+	if len(p.Mothers) > 0 {
+		for _, m := range p.Mothers {
+			if n.isSelfMotherEntry(m) {
+				return true
+			}
 		}
+		return false
 	}
-	// Ring-derived set (no explicit list): defer to the engine's own role
-	// derivation — with a ring attached it is scoped; without one every node
-	// is a mother by the engine's definition and stays in scope.
-	if len(p.Mothers) == 0 {
-		return n.Engine.IsMotherInSet(processID)
-	}
-	return false
+	return n.Engine.IsMotherInSet(processID)
 }
 
 // readIsLocal reports whether this node holds AUTHORITATIVE state for the
-// process — the mother rule's read gate (decision D1). Locally-configured
-// processes (tests, founding) and processes this node is a mother of serve
-// locally; chain-derived processes whose mothers are elsewhere do NOT:
-// a registry-only placeholder has no state, and a non-mother that received
-// a mesh-wide spawn holds only initial state — both would answer empty or
-// stale (INV-CONV: convergence is per-process among that process's mothers).
+// process — the mother rule's read gate. Only a mother of the process serves
+// reads locally; a registry-only placeholder or a non-mother never answers
+// from a stale or partial local map. Non-mothers return a typed
+// NotMotherError carrying the process's real mother route; they do not
+// forward the request.
 func (n *Node) readIsLocal(processID string) bool {
 	if !n.replicaScope(processID) {
 		return false
@@ -10494,35 +10739,6 @@ func (n *Node) readIsLocal(processID string) bool {
 // is frozen wherever the last local apply left it (often at spawn: empty). An
 // answering route that skips this check serves that stale map as current.
 func (n *Node) ServesLocalReads(processID string) bool { return n.readIsLocal(processID) }
-
-// primaryMotherURL resolves the forwarding target for a non-local read: the
-// pinned primary first (decision D1), the remaining mothers as fallback so a
-// dead primary does not black-hole reads, skipping this node itself. Empty
-// when nothing resolves.
-func (n *Node) primaryMotherURL(processID string) string {
-	p, ok := n.Engine.GetProcess(processID)
-	if !ok {
-		return ""
-	}
-	entries := make([]string, 0, len(p.Mothers)+1)
-	if p.PrimaryMother != "" {
-		entries = append(entries, p.PrimaryMother)
-	}
-	for _, m := range p.Mothers {
-		if m != p.PrimaryMother {
-			entries = append(entries, m)
-		}
-	}
-	for _, e := range entries {
-		if e == "" || n.isSelfMotherEntry(e) {
-			continue
-		}
-		if u := n.resolveMotherEntry(e); u != "" {
-			return u
-		}
-	}
-	return ""
-}
 
 // primaryMotherOnlyURL resolves the process's designated primary mother to a
 // transport URL — with NO fallback to the other mothers. Process state has
@@ -10562,47 +10778,9 @@ func (n *Node) primaryMotherOnlyURL(processID string, nodes []network.NodeInfo) 
 	return "", false, fmt.Errorf("process %s: primary mother %q does not resolve to an endpoint", processID, p.PrimaryMother)
 }
 
-// forwardRead relays an unsigned read to the process's primary mother (one
-// hop; decision D1). Returns true when the response was written. A request
-// that arrives already forwarded is answered 503 instead of being forwarded
-// again — a read never loops.
-func (n *Node) forwardRead(w http.ResponseWriter, r *http.Request, msg types.Message) bool {
-	if r.URL.Query().Get("forwarded") == "1" {
-		http.Error(w, "not a replica: read already forwarded once", http.StatusServiceUnavailable)
-		return true
-	}
-	target := n.primaryMotherURL(msg.ProcessID)
-	if target == "" {
-		return false
-	}
-	body, err := json.Marshal(msg)
-	if err != nil {
-		return false
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target+"/read?forwarded=1", bytes.NewReader(body))
-	if err != nil {
-		return false
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := n.dial(req)
-	if err != nil {
-		log.Printf("node %s: forwarding read for %s to %s failed: %v", n.ID, msg.ProcessID, target, err)
-		return false
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return false
-	}
-	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(data)
-	return true
-}
-
-// handleReadProc serves the relayed computed read (POST /readproc): the
-// forwarding side of Node.ReadProcess. It refuses non-local processes — a
-// mother answers, a placeholder never does.
+// handleReadProc serves a computed read (POST /readproc). Reads are
+// mother-only: a non-mother refuses with 421 + its mother route and never
+// forwards or evaluates against a stale local map.
 func (n *Node) handleReadProc(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -10621,8 +10799,13 @@ func (n *Node) handleReadProc(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing process or fn", http.StatusBadRequest)
 		return
 	}
-	if !n.readIsLocal(req.Process) {
-		http.Error(w, "not a replica", http.StatusServiceUnavailable)
+	if err := n.readGateError(req.Process); err != nil {
+		var nm *NotMotherError
+		if errors.As(err, &nm) {
+			writeNotMother(w, nm)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	outputs, readKeys, root, proofs, err := n.Engine.ReadProcess(req.Process, req.Fn, req.Args)
@@ -10639,9 +10822,9 @@ func (n *Node) handleReadProc(w http.ResponseWriter, r *http.Request) {
 	}{outputs, readKeys, root, proofs})
 }
 
-// handleStateProof serves the relayed proof-carrying state read (GET
-// /stateproof): the forwarding side of Node.StateProof / Node.Read. It
-// refuses non-local processes for the same reason as handleReadProc.
+// handleStateProof serves a proof-carrying state read (GET /stateproof).
+// Reads are mother-only: a non-mother refuses with 421 + its mother route and
+// never forwards.
 func (n *Node) handleStateProof(w http.ResponseWriter, r *http.Request) {
 	pid := r.URL.Query().Get("process")
 	key := r.URL.Query().Get("key")
@@ -10649,8 +10832,13 @@ func (n *Node) handleStateProof(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing process or key", http.StatusBadRequest)
 		return
 	}
-	if !n.readIsLocal(pid) {
-		http.Error(w, "not a replica", http.StatusServiceUnavailable)
+	if err := n.readGateError(pid); err != nil {
+		var nm *NotMotherError
+		if errors.As(err, &nm) {
+			writeNotMother(w, nm)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
 	value, proof, root, err := n.Engine.StateProof(pid, key)
@@ -10715,83 +10903,6 @@ func (n *Node) ReadSlot(processID string) uint64 {
 	n.readSlots[processID] = ck.Slot
 	n.readSlotMu.Unlock()
 	return ck.Slot
-}
-
-// forwardReadProc relays a computed read to the process's primary mother.
-func (n *Node) forwardReadProc(processID, fn string, args []string) ([]byte, []string, hash.H256, map[string]smt.Proof, error) {
-	target := n.primaryMotherURL(processID)
-	if target == "" {
-		return nil, nil, hash.H256{}, nil, fmt.Errorf("node: no route to a mother of %q (not a replica)", processID)
-	}
-	body, err := json.Marshal(struct {
-		Process string   `json:"process"`
-		Fn      string   `json:"fn"`
-		Args    []string `json:"args"`
-	}{processID, fn, args})
-	if err != nil {
-		return nil, nil, hash.H256{}, nil, err
-	}
-	req, err := http.NewRequest(http.MethodPost, target+"/readproc", bytes.NewReader(body))
-	if err != nil {
-		return nil, nil, hash.H256{}, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := n.dial(req)
-	if err != nil {
-		return nil, nil, hash.H256{}, nil, fmt.Errorf("node: forward read %s/%s to %s: %w", processID, fn, target, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, nil, hash.H256{}, nil, fmt.Errorf("node: forward read %s/%s to %s: status %d: %s",
-			processID, fn, target, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	var out struct {
-		Outputs  []byte               `json:"outputs"`
-		ReadKeys []string             `json:"read_keys"`
-		Root     hash.H256            `json:"root"`
-		Proofs   map[string]smt.Proof `json:"proofs"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, nil, hash.H256{}, nil, fmt.Errorf("node: forward read %s/%s decode: %w", processID, fn, err)
-	}
-	return out.Outputs, out.ReadKeys, out.Root, out.Proofs, nil
-}
-
-// forwardStateProof relays a proof-carrying state read to the primary
-// mother, returning the mother's height too (the freshness coordinate of
-// the proof — the local height of a non-mother says nothing about the
-// process).
-func (n *Node) forwardStateProof(processID, key string) ([]byte, smt.Proof, hash.H256, int64, error) {
-	target := n.primaryMotherURL(processID)
-	if target == "" {
-		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: no route to a mother of %q (not a replica)", processID)
-	}
-	reqURL := target + "/stateproof?process=" + url.QueryEscape(processID) + "&key=" + url.QueryEscape(key)
-	req, err := http.NewRequest(http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, smt.Proof{}, hash.H256{}, 0, err
-	}
-	resp, err := n.dial(req)
-	if err != nil {
-		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s to %s: %w", processID, key, target, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s to %s: status %d: %s",
-			processID, key, target, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	var out struct {
-		Value  []byte    `json:"value"`
-		Proof  smt.Proof `json:"proof"`
-		Root   hash.H256 `json:"root"`
-		Height int64     `json:"height"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, smt.Proof{}, hash.H256{}, 0, fmt.Errorf("node: forward state proof %s/%s decode: %w", processID, key, err)
-	}
-	return out.Value, out.Proof, out.Root, out.Height, nil
 }
 
 // drainAllPendingVoids retries every buffered void (used by the void monitor
@@ -11985,14 +12096,11 @@ func (n *Node) handlePeers(w http.ResponseWriter, r *http.Request) {
 // StateProof returns the Merkle proof that a key's value belongs to the
 // process's state root — the proof-carrying read path the access layer
 // serves (SDD v3.0 §12.3): a client verifies {value, proof, root} without
-// trusting this node.
+// trusting this node. Reads are mother-only: a non-mother returns a typed
+// NotMotherError carrying the mother route instead of forwarding.
 func (n *Node) StateProof(processID, key string) ([]byte, smt.Proof, hash.H256, error) {
-	if n.shouldForwardRead(processID) {
-		// Decision D1: one hop to the process's primary mother. The proof is
-		// self-contained (value + siblings against the mother's root), so the
-		// client's verification is unchanged.
-		value, proof, root, _, err := n.forwardStateProof(processID, key)
-		return value, proof, root, err
+	if err := n.readGateError(processID); err != nil {
+		return nil, smt.Proof{}, hash.H256{}, err
 	}
 	return n.Engine.StateProof(processID, key)
 }
@@ -12001,12 +12109,11 @@ func (n *Node) StateProof(processID, key string) ([]byte, smt.Proof, hash.H256, 
 // — the Tier-2 computed read of the URL pipeline (SDD §17.4): no state
 // change, no consensus, no gas. The returned {root, proofs} derive from the
 // same snapshot the handler ran against, so a client re-runs the public
-// module over the proven inputs and reproduces the result (I-DR-3). A
-// process this node does not replicate is read at its primary mother
-// (decision D1) — the URL pipeline works identically on every node.
+// module over the proven inputs and reproduces the result (I-DR-3). Reads are
+// mother-only: a non-mother returns NotMotherError, never a forwarded result.
 func (n *Node) ReadProcess(processID, fn string, args []string) ([]byte, []string, hash.H256, map[string]smt.Proof, error) {
-	if n.shouldForwardRead(processID) {
-		return n.forwardReadProc(processID, fn, args)
+	if err := n.readGateError(processID); err != nil {
+		return nil, nil, hash.H256{}, nil, err
 	}
 	return n.Engine.ReadProcess(processID, fn, args)
 }
@@ -12022,18 +12129,10 @@ func (n *Node) Height() int64 {
 
 // Read serves a proof-carrying read through the lite.ReadServer surface: the
 // value, its Merkle proof, the state root, and the committed height. A Lite
-// node uses this node as its backbone (SDD v3.0 §12.3). A process this node
-// does not replicate is read at its primary mother (decision D1) — the
-// freshness coordinate is the MOTHER's height, because the local height of
-// a non-mother says nothing about the process.
+// node uses this node as its backbone (SDD v3.0 §12.3). Reads are mother-only:
+// a non-mother returns NotMotherError so the client retargets directly; the
+// height returned is always this mother's committed height.
 func (n *Node) Read(req lite.ReadRequest) (*lite.ReadResponse, error) {
-	if n.shouldForwardRead(req.Process) {
-		value, proof, root, height, err := n.forwardStateProof(req.Process, req.Key)
-		if err != nil {
-			return nil, err
-		}
-		return &lite.ReadResponse{Value: value, Proof: proof, Root: root, Height: height, Source: "forwarded"}, nil
-	}
 	value, proof, root, err := n.StateProof(req.Process, req.Key)
 	if err != nil {
 		return nil, err
@@ -13636,21 +13735,10 @@ func (n *Node) genesisSyncFull(ctx context.Context, seed string, requireCore boo
 		return fmt.Errorf("node %s: genesis sync decode from %s: %w", n.ID, seed, err)
 	}
 
-	// Apply logs in slot order. STABLE, and the stability is load-bearing:
-	// slots are PER-PROCESS, so every core spawn sits at slot 0 of its own
-	// schedule and the tie group is all of them at once. An unstable sort
-	// reorders that group, and replay order then disagrees with the order the
-	// seed actually committed in — which matters because a settle-time write
-	// can depend on when a process first exists locally. `gw:pool` is the
-	// concrete case: the pre-§18.22K path dropped the gateway share of a fee
-	// that settles before gateway is registered (a joiner that sorted
-	// gateway's spawn first credited a pool the seed never had). The mirror
-	// now DEFERS such shares (pendingGatewayPool; flushed when the state
-	// appears, with the settle-slot watermark filtering what a restored
-	// checkpoint already holds), so the share lands once on every applier —
-	// and keeping ties in the seed's emission order still makes replay
-	// reproduce the seed byte for byte for any remaining order-sensitive
-	// write.
+	// Apply logs in slot order. STABLE: slots are PER-PROCESS, so every core
+	// spawn sits at slot 0 of its own schedule and the tie group is all of
+	// them at once. Keeping ties in the seed's emission order makes replay
+	// reproduce the seed byte for byte.
 	// Dedup is PER LOG, not per process: a node
 	// that already holds a core process still re-pulls its message logs at
 	// boot to catch up on facts committed after its last sync — passive

@@ -271,10 +271,9 @@ type SCP struct {
 	// writes route through it.
 	st *state.Index
 
-	// hbMu serializes every read-modify-write on the two pieces of
-	// settlement-owned replicated state: the HB genesis ledger (every bal:
-	// key — the mesh's single ledger of account) and the gateway process's
-	// gw:pool top-up. Both are written by two DIFFERENT mechanisms:
+	// hbMu serializes every read-modify-write on settlement-owned replicated
+	// state: the HB genesis ledger (every bal: key — the mesh's single ledger
+	// of account). It is written by two DIFFERENT mechanisms:
 	//
 	//	(a) settlement — settleFee / settlePayments / topups, a node-local
 	//	    protocol rule applied at log-apply time; and
@@ -299,19 +298,6 @@ type SCP struct {
 	// already holds hbMu must use the *Locked hb helpers and
 	// applyProcessStateDiffLocked rather than the public ones.
 	hbMu sync.Mutex
-
-	// pendingGatewayPool holds settle top-ups that arrived BEFORE the
-	// gateway process's state existed locally — the founder applies the hns
-	// core spawn's settle while only hb is founded, and a joiner may apply an
-	// early settle before the gateway's state namespace is created. Dropping
-	// those operations was a permanent mothers-only divergence (the founder's
-	// founder-order drop is what made n1 diverge from an otherwise-converged
-	// mesh); deferring them is exact, because the mirror is a sum of
-	// operations, and each entry carries its hb settle slot so a restored
-	// checkpoint's watermark can filter what it already holds. Flushed by
-	// flushGatewayPoolPending the moment the state namespace appears.
-	// Guarded by hbMu (it is only ever read/written under it).
-	pendingGatewayPool []gatewayPoolTopUp
 
 	// processLocks provides per-process commit locks so that commits for
 	// different processes proceed in parallel. The global s.mu is still used
@@ -389,6 +375,12 @@ type SCP struct {
 	// remotely-applied logs (those re-gossip via the node's own forwarding
 	// path, which carries the hop count).
 	CommitHook func(log *types.ExecutionLog)
+
+	// RemoteCommitHook is invoked after a log from another node is applied
+	// (gossip, pull-sync, pending drain). It runs OUTSIDE the engine lock, so
+	// the node layer can drive post-apply logic (e.g. read-epoch reporting)
+	// on non-primary mothers without re-gossiping the log.
+	RemoteCommitHook func(log *types.ExecutionLog)
 
 	// PreCommitHook is invoked with the log of a locally-executed message
 	// AFTER execution but BEFORE the commit is finalized — the slot-aura
@@ -1766,45 +1758,6 @@ func (s *SCP) FundBalance() uint64 {
 	return s.fund
 }
 
-// PaySnapshotSigners pays each member of a snapshot committee from the
-// Self-Reliance Fund (SDD §9.2: snapshot creators are paid). The reward is a
-// fixed per-signer grant from the accrued 5% pool — the same pool that
-// endows storage — so snapshot service is a funded, competitive role rather
-// than an unfunded burden. Deterministic: the same committee and reward pay
-// the same credits on every node. Returns the total paid.
-//
-// PRE-LEDGER ONLY (§18.20). On a ledger mesh the Fund lives in FundWallet's
-// bal: entry (hb state), and hb state moves ONLY through hb's own log
-// sequence — a direct debit here would be a one-sided write outside that
-// sequence (the writer class W7 deleted), and paying from the legacy
-// counter would mint credits in the in-memory payees map (§18.13's phantom
-// currency). So a ledger mesh is REFUSED with an error: wiring snapshot pay
-// means emitting a transfer instruction in hb's sequence, which lands with
-// the snapshot wave that first has a production caller.
-func (s *SCP) PaySnapshotSigners(signers []hash.H256, reward uint64) (uint64, error) {
-	if reward == 0 || len(signers) == 0 {
-		return 0, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.hbLedgerExists() {
-		return 0, fmt.Errorf("scp: snapshot payout refused on a ledger mesh: the Fund is FundWallet (hb state) and hb state moves only through hb's own log sequence — a node-local payout would pay phantom currency (§18.13, §18.20)")
-	}
-	total := reward * uint64(len(signers))
-	if s.fund < total {
-		total = s.fund // never overdraw the Fund; pay what it holds
-		reward = total / uint64(len(signers))
-	}
-	if reward == 0 {
-		return 0, nil
-	}
-	for _, sig := range signers {
-		s.credit(sig, reward)
-	}
-	s.fund -= total
-	return total, nil
-}
-
 // BalanceOf returns an address's accumulated earnings across all committed
 // logs: executor fees, child verifier payments, and dev revenue (SDD §11.5).
 // Deterministic and identical on every node that has applied the same logs.
@@ -2112,7 +2065,6 @@ func (s *SCP) spawnProcessLocked(p *types.Process, initialState map[string][]byt
 	}
 	s.processes[cp.ID] = cp
 	s.st.Create(cp.ID, initialState)
-	s.flushGatewayPoolPending(cp.ID)
 	cp.StateRoot = s.st.StateRoot(cp.ID)
 	s.chainRootDirty = true // Fix #6: new process created
 	if s.SpawnHook != nil {
@@ -2648,7 +2600,6 @@ func (s *SCP) commitSpawn(log *types.ExecutionLog, p *types.Process, initialStat
 	s.processes[p.ID] = &reg
 	s.chainDerived[p.ID] = struct{}{}
 	s.st.Create(p.ID, initialState)
-	s.flushGatewayPoolPending(p.ID)
 	reg.StateRoot = s.st.StateRoot(p.ID)
 	s.chainRootDirty = true // Fix #6
 	// Advance the slot schedule past the spawn log, exactly as the remote
@@ -2761,6 +2712,9 @@ func (s *SCP) SendMessage(ctx context.Context, msg types.Message, signer Signer)
 	if err != nil {
 		return nil, err
 	}
+	// Read-epoch open/report/refill are node-local and never submitted as
+	// consensus logs; only one readsettle log per process per epoch reaches
+	// the engine (handled below).
 	// Owner-level process management commands: setfeepolicy, topup, setowner,
 	// mint, and delete are intercepted after the slot grant but before VM
 	// execution. They modify the process registry (or, for mint, the process's
@@ -2809,6 +2763,9 @@ func (s *SCP) SendMessage(ctx context.Context, msg types.Message, signer Signer)
 	// the last node-local ledger writer.
 	if IsBillRequest(msg) {
 		return s.handleBill(ctx, msg, p, signer, slot)
+	}
+	if IsReadSettleRequest(msg) {
+		return s.handleReadSettle(ctx, msg, p, signer, slot)
 	}
 	// IPC topup (single ledger): a process may fund its target from its OWN
 	// wallet by emitting `topup <amount>` — process-to-process funding
@@ -3966,9 +3923,7 @@ var (
 	// FundWallet is the Self-Reliance Fund's ledger wallet (5% of every fee).
 	FundWallet = hash.Sum256([]byte("harambee:self-reliance-fund"))
 	// ReadPoolWallet is the Read Pool's ledger wallet (15% of the post-Fund
-	// remainder). Gateway claims draw from the gw:pool state key, which is
-	// topped up in lockstep — the ledger wallet is the public accounting
-	// view of the same HB.
+	// remainder).
 	ReadPoolWallet = hash.Sum256([]byte("harambee:read-pool"))
 )
 
@@ -4020,22 +3975,9 @@ func (s *SCP) settlePayments(log *types.ExecutionLog) {
 		s.fund += split.Fund
 	}
 	// Fold (W7): a non-hb log's hb-ledger effects (Fund / Read Pool /
-	// executor / children / owner credits, claim payouts) move into hb's
-	// own sequence as a settle log. Only the gateway-state pool mirror
-	// below stays local: the mirror is gateway process state (claims draw
-	// from it), not hb state.
+	// executor / children / owner credits) move into hb's own sequence as
+	// a settle log.
 	if meshHasHB && log.ProcessID != GenesisTokenID {
-		// The gateway-state pool mirror is NOT topped up here. This branch
-		// runs at the parent log's commit/apply, whose position in the
-		// local sequence varies by node (arrival order) and is skipped
-		// entirely on a node where the gateway process is not registered
-		// yet — the live divergence this move removes (n1/n3 gw:pool
-		// 7507968750000000 vs n2/n4 7347656250000000 while the Read Pool
-		// WALLET balance was identical on all four: hb converged, its
-		// mirror did not). The top-up now happens when the parent's SETTLE
-		// log applies (applyFeeSettlementLocked / applySpawnSettlementLocked),
-		// i.e. at one deterministic point of hb's own sequence on every
-		// applier — the same sequence point as the Read Pool wallet credit.
 		return
 	}
 	credit := func(addr hash.H256, amt uint64) {
@@ -4054,49 +3996,10 @@ func (s *SCP) settlePayments(log *types.ExecutionLog) {
 	if split.Fund > 0 && haveLedger {
 		s.hbCredit(FundWallet, split.Fund)
 	}
-	// Gateway Pool (SDD §21.6): 15% of the remainder funds the Read Pool
-	// for phone read gateway rewards. Two writes, one fact: the gw:pool
-	// state key (what gateway claims draw from) is topped up in lockstep
-	// with the Read Pool's protocol WALLET in the hb ledger (the public
-	// holder view). READ-MODIFY-WRITE: settlement must ACCUMULATE — the
-	// direct Apply here bypasses the gateway VM, so overwriting the key
-	// would silently destroy earlier top-ups on every fee.
-	if split.GatewayPool > 0 {
-		if haveLedger {
-			s.hbCredit(ReadPoolWallet, split.GatewayPool)
-		}
-		if meshHasHB {
-			// hb's own fee-bearing logs settle inline at first insertion;
-			// their slot is in hb's sequence, so the same watermark that
-			// guards the settle-log mutation keeps a checkpoint-covered log
-			// from folding a second time after a restore.
-			_ = s.settleGatewayPoolTopUp(log.Slot, split.GatewayPool)
-		} else {
-			s.topUpGatewayPool(split.GatewayPool)
-		}
-	}
-	// Gateway claim payout (SDD §22): when a gateway's claim commits, its
-	// log output "ok claimed <amt> for <addr>" is the deterministic fact —
-	// credit the gateway's wallet from the Read Pool's protocol wallet in
-	// the hb ledger. Before this, claimed rewards vanished: pool debited,
-	// gateway never paid.
-	if haveLedger && len(log.ProcessID) > 0 && log.ProcessID == "gateway" &&
-		strings.HasPrefix(string(log.Outputs), "ok claimed ") {
-		var amt uint64
-		var addr string
-		if _, err := fmt.Sscanf(string(log.Outputs), "ok claimed %d mHB for %s", &amt, &addr); err == nil && amt > 0 && addr != "" {
-			if addrHex, ok := normalizeHexAddress(addr); !ok {
-				fmt.Printf("scp: CLAIM PAYOUT REJECTED for %q: invalid address (%d mHB)\n", addr, amt)
-			} else if s.hbDebit(ReadPoolWallet, amt) {
-				if !s.hbCreditAddr(addrHex, amt) {
-					fmt.Printf("scp: CLAIM PAYOUT CREDIT FAILED for %s (%d mHB)\n", addrHex, amt)
-				}
-			} else {
-				// Loud, never silent: the state pool was already debited,
-				// so a missing ledger mirror means the payout vanished.
-				fmt.Printf("scp: CLAIM PAYOUT FAILED for %s: read pool wallet insufficient (%d mHB) — fund it with the genesis read-pool allocation\n", addrHex, amt)
-			}
-		}
+	// Read Pool (SDD §21.6): 15% of the remainder is credited to the Read
+	// Pool's protocol WALLET in the hb ledger (the public holder view).
+	if split.GatewayPool > 0 && haveLedger {
+		s.hbCredit(ReadPoolWallet, split.GatewayPool)
 	}
 	// P2P / fiat-withdrawal settlement moved out of core: the vault process
 	// (W4) owns deposit/withdraw escrow and pays out via native transfers.
@@ -4126,278 +4029,12 @@ func (s *SCP) settlePayments(log *types.ExecutionLog) {
 	credit(log.Owner, split.DevShare)
 }
 
-// gatewayPoolLogDelta derives the RELATIVE gw:pool operation a gateway log's
-// signed body carries, so every applier can recompute the mirror from its own
-// local value instead of trusting an absolute value computed against the
-// executor's snapshot. Only the two module actions that write the key are
-// recognized; anything else reports false and the caller keeps the signed
-// absolute diff (an unknown action is never reinterpreted).
-//
-//	claim      → output "ok claimed <amt> mHB for <addr>"   → −amt
-//	topup-pool → input   "topup-pool <amt>"                 → +amt
-//
-// The claim output is the SAME shape settlementInstruction parses to build a
-// claim's settle log — one canonical fact, two readers.
-func gatewayPoolLogDelta(log *types.ExecutionLog) (int64, bool) {
-	fields := strings.Fields(string(log.Inputs))
-	if len(fields) == 0 {
-		return 0, false
-	}
-	switch fields[0] {
-	case "claim":
-		var amt uint64
-		var addr string
-		if _, err := fmt.Sscanf(string(log.Outputs), "ok claimed %d mHB for %s", &amt, &addr); err != nil || amt == 0 {
-			return 0, false
-		}
-		if amt > math.MaxInt64 {
-			return 0, false
-		}
-		return -int64(amt), true
-	case "topup-pool":
-		if len(fields) != 2 {
-			return 0, false
-		}
-		amt, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil || amt == 0 || amt > math.MaxInt64 {
-			return 0, false
-		}
-		return int64(amt), true
-	}
-	return 0, false
-}
-
-// applyGatewayPoolDelta accumulates a SIGNED relative operation into the
-// gateway process's gw:pool key — the balance gateway claims draw from, and
-// the one state key the engine itself writes outside the gateway's own logs.
-// Every writer is relative and runs under hbMu, so the final value is the SUM
-// of the operations every node applied, independent of the order in which
-// settles and the gateway's own logs interleaved locally. Absolute
-// read-modify-writes made the mirror a function of that interleaving: the
-// live 4-node split (n1/n3 gw:pool 7507968750000000 vs n2/n4
-// 7347656250000000, with an identical hb Read Pool wallet) is exactly what
-// that costs.
-//
-// hbMu is held for the same reason it covers the hb ledger: this is a
-// node-local settlement write racing replicated diffs, and
-// CommitBatchParallel's phase-2 settle loop holds no engine lock. Caller
-// must hold s.mu (or the gateway processLock); takes hbMu itself.
-//
-// The negative branch clamps at zero: a node lagging an earlier relative
-// top-up cannot underflow the shared pool — the operations are commutative,
-// so the clamp is only reachable mid-lag and the next top-up restores the
-// exact total.
-func (s *SCP) applyGatewayPoolDelta(delta int64) error {
-	if delta == 0 {
-		return nil
-	}
-	s.hbMu.Lock()
-	defer s.hbMu.Unlock()
-	return s.applyGatewayPoolDeltaLocked(delta)
-}
-
-// applyGatewayPoolDeltaLocked is the MODULE-operation path (claim debits and
-// topup-pool credits normalized to relative ops by applyLogStateDiff). A
-// gateway log cannot precede the gateway's own spawn, so a missing process or
-// state namespace here is an apply failure (gap heal retries it), never a
-// deferral: only SETTLE top-ups can legitimately arrive before the gateway
-// exists — hb's sequence runs first at the founding — and those carry the
-// watermark logic of settleGatewayPoolTopUpLocked instead.
-func (s *SCP) applyGatewayPoolDeltaLocked(delta int64) error {
-	if _, ok := s.processes["gateway"]; !ok {
-		return fmt.Errorf("%w: %q", ErrProcessNotFound, "gateway")
-	}
-	var pool uint64
-	if raw, ok := s.st.GetKey("gateway", "gw:pool"); ok && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &pool)
-	}
-	pool = gatewayPoolAdd(pool, delta)
-	raw, err := json.Marshal(pool)
-	if err != nil {
-		return err
-	}
-	if err := s.st.Apply("gateway", map[string][]byte{"gw:pool": raw}, 0); err != nil {
-		return err
-	}
-	if gwProc, ok := s.processes["gateway"]; ok {
-		gwProc.StateRoot = s.st.StateRoot("gateway")
-	}
-	return nil
-}
-
-// gatewayPoolAdd applies a signed delta to an unsigned pool value, clamping
-// at zero. The operations are commutative, so a clamp is only reachable on a
-// node that is momentarily behind an earlier relative top-up; the next
-// top-up restores the exact total.
-func gatewayPoolAdd(pool uint64, delta int64) uint64 {
-	if delta > 0 {
-		return pool + uint64(delta)
-	}
-	d := uint64(-delta)
-	if d >= pool {
-		return 0
-	}
-	return pool - d
-}
-
-// gatewayPoolMarkKey is the settle-slot watermark kept IN the gateway's own
-// state: the hb slot of the newest settle top-up already folded into
-// gw:pool. It travels with the state (checkpoints included), which is what
-// makes the fold idempotent across a restore.
-const gatewayPoolMarkKey = "gw:poolmark"
-
-// gatewayPoolTopUp is one deferred settle top-up: the settle fact's hb slot
-// and its GatewayPool share. Slot 0 marks a legacy (no-hb) top-up, which has
-// no hb sequence to watermark and always applies.
-type gatewayPoolTopUp struct {
-	slot uint64
-	amt  uint64
-}
-
-// settleGatewayPoolTopUp folds a settlement's GatewayPool share into the
-// gateway-state mirror exactly once per settle fact. settleSlot is the hb
-// slot of that fact (the settle log itself, or an hb log settled inline):
-// hb logs apply in slot order on every node, so the slot is a monotone
-// watermark — once settle N is folded, the mirror also reflects every settle
-// below N. Keeping the watermark inside the gateway state is what makes a
-// checkpointed restore exact: a node that installs a gateway checkpoint
-// captured AFTER settle N must skip N when it then pulls hb's tail from an
-// hb checkpoint that predates N. Without it the node folds N twice — the live
-// post-restart +1-share divergence (n3 = every other node + slot 129's share,
-// with the hb Read Pool wallet still in agreement on all four). A top-up that
-// arrives before the gateway state exists is deferred (never dropped — the
-// founder-order case) and flushed when the state namespace appears; the
-// watermark then filters whatever the installed snapshot already contains.
-func (s *SCP) settleGatewayPoolTopUp(settleSlot, amt uint64) error {
-	if amt == 0 {
-		return nil
-	}
-	s.hbMu.Lock()
-	defer s.hbMu.Unlock()
-	return s.settleGatewayPoolTopUpLocked(settleSlot, amt)
-}
-
-// settleGatewayPoolTopUpLocked is settleGatewayPoolTopUp's body; caller must
-// hold hbMu.
-func (s *SCP) settleGatewayPoolTopUpLocked(settleSlot, amt uint64) error {
-	if _, ok := s.processes["gateway"]; !ok {
-		s.pendingGatewayPool = append(s.pendingGatewayPool, gatewayPoolTopUp{slot: settleSlot, amt: amt})
-		return nil
-	}
-	if _, ok := s.st.Tree("gateway"); !ok {
-		// The process entry exists (registry synced) but the state
-		// namespace does not yet: same deferral. Existence is a tree handle,
-		// not a materialized copy.
-		s.pendingGatewayPool = append(s.pendingGatewayPool, gatewayPoolTopUp{slot: settleSlot, amt: amt})
-		return nil
-	}
-	var mark uint64
-	if raw, ok := s.st.GetKey("gateway", gatewayPoolMarkKey); ok && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &mark)
-	}
-	watermarked := settleSlot > 0
-	if watermarked && settleSlot <= mark {
-		// Already folded into the snapshot this state came from (a
-		// checkpoint captured after this settle, or a replay).
-		return nil
-	}
-	var pool uint64
-	if raw, ok := s.st.GetKey("gateway", "gw:pool"); ok && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &pool)
-	}
-	pool += amt
-	diff := map[string][]byte{}
-	raw, err := json.Marshal(pool)
-	if err != nil {
-		return err
-	}
-	diff["gw:pool"] = raw
-	if watermarked {
-		markRaw, err := json.Marshal(settleSlot)
-		if err != nil {
-			return err
-		}
-		diff[gatewayPoolMarkKey] = markRaw
-	}
-	if err := s.st.Apply("gateway", diff, 0); err != nil {
-		if errors.Is(err, state.ErrUnknownProcess) {
-			s.pendingGatewayPool = append(s.pendingGatewayPool, gatewayPoolTopUp{slot: settleSlot, amt: amt})
-			return nil
-		}
-		return err
-	}
-	if gwProc, ok := s.processes["gateway"]; ok {
-		gwProc.StateRoot = s.st.StateRoot("gateway")
-	}
-	return nil
-}
-
-// flushGatewayPoolPending applies the settle top-ups that arrived before the
-// gateway's state namespace existed. Called immediately after the namespace
-// is created by the gateway's SPAWN (commit / remote apply / rebuild replay)
-// and after a checkpoint install; from that point the process entry and its
-// state agree, and every deferred operation goes through the watermark check,
-// so operations the installed snapshot already reflects are skipped and the
-// rest land exactly once. No-op for any other process, or when nothing is
-// pending.
-func (s *SCP) flushGatewayPoolPending(pid string) {
-	if pid != "gateway" {
-		return
-	}
-	s.hbMu.Lock()
-	ops := s.pendingGatewayPool
-	s.pendingGatewayPool = nil
-	s.hbMu.Unlock()
-	for _, op := range ops {
-		_ = s.settleGatewayPoolTopUp(op.slot, op.amt)
-	}
-}
-
-// topUpGatewayPool accumulates a SLOTLESS settlement top-up: the legacy
-// no-ledger settlePayments path used by tests/setup (no hb sequence exists to
-// watermark) and direct setup calls. Ledger settles go through
-// settleGatewayPoolTopUp with their hb slot.
-func (s *SCP) topUpGatewayPool(amt uint64) {
-	if amt == 0 {
-		return
-	}
-	_ = s.settleGatewayPoolTopUp(0, amt)
-}
-
-// applyLogStateDiff applies a committed log's state diff, normalizing the
-// gateway pool mirror. The gateway module writes gw:pool as an ABSOLUTE
-// value computed against the executor's snapshot (claim and topup-pool); a
-// replica whose mirror reached the same point through a different local
-// interleaving of settles and gateway logs would fork on that value. The
-// signed body names the exact operation, so each applier re-derives it
-// against its OWN mirror (−amt / +amt) and the mirror becomes a function of
-// the multiset of operations — every other key applies verbatim.
+// applyLogStateDiff applies a committed log's state diff.
 func (s *SCP) applyLogStateDiff(log *types.ExecutionLog, diff map[string][]byte) error {
 	if log == nil {
 		return fmt.Errorf("scp: apply log state diff: nil log")
 	}
-	if log.ProcessID != "gateway" || log.Failed {
-		return s.applyStateDiff(log.ProcessID, diff)
-	}
-	if _, ok := diff["gw:pool"]; !ok {
-		return s.applyStateDiff(log.ProcessID, diff)
-	}
-	delta, ok := gatewayPoolLogDelta(log)
-	if !ok {
-		// An engine-unknown gateway action wrote the key: keep the signed
-		// absolute value rather than guess at its semantics.
-		return s.applyStateDiff(log.ProcessID, diff)
-	}
-	rest := make(map[string][]byte, len(diff))
-	for k, v := range diff {
-		if k != "gw:pool" {
-			rest[k] = v
-		}
-	}
-	if err := s.applyStateDiff(log.ProcessID, rest); err != nil {
-		return err
-	}
-	return s.applyGatewayPoolDelta(delta)
+	return s.applyStateDiff(log.ProcessID, diff)
 }
 
 // credit adds amt to an address's earnings. Caller must hold s.mu.
@@ -4939,6 +4576,11 @@ func (s *SCP) applyManagementMutationLocked(log *types.ExecutionLog, p *types.Pr
 		delete(s.nextSlot, p.ID)
 		delete(s.chainDerived, p.ID)
 		delete(s.registryOnly, p.ID)
+		delete(s.grantMeta, p.ID)
+		delete(s.grantMsgs, p.ID)
+		delete(s.slotKeys, p.ID)
+		delete(s.inflight, p.ID)
+		s.st.Delete(p.ID)
 		return true, nil
 	case strings.HasPrefix(data, "mint "):
 		// Supply inflation: replay derives everything from the LOG (Sender,
@@ -5043,30 +4685,31 @@ func (s *SCP) applyRemoteManagementLocked(log *types.ExecutionLog) (bool, error)
 
 func (s *SCP) commitManagement(p *types.Process, log *types.ExecutionLog) (*types.ExecutionLog, error) {
 	s.mu.Lock()
+	cur, ok := s.processes[p.ID]
+	if !ok {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", ErrProcessNotFound, p.ID)
+	}
 	if log.Slot != s.appliedSlot[p.ID] {
 		s.mu.Unlock()
 		return nil, &PrefixGapError{Process: p.ID, From: s.appliedSlot[p.ID], To: log.Slot}
 	}
+	// Apply the management mutation only AFTER the slot check and under the
+	// same lock as schedule + publish. A failed slot or append must not leave
+	// registry/state half-mutated with no log.
+	deleted, err := s.applyManagementMutationLocked(log, cur)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	log.Status = types.StatusPublished
-	if log.Slot+1 > s.appliedSlot[p.ID] {
-		s.appliedSlot[p.ID] = log.Slot + 1
-	}
-	if log.Slot+1 > s.nextSlot[p.ID] {
-		s.nextSlot[p.ID] = log.Slot + 1
-	}
-	s.releaseSlotLocked(p.ID, log.Slot)
-	// Management logs fill a slot too: record ownership in the slot ledger
-	// (SDD §9.2 single-writer) like every other apply path.
-	s.recordSlotTxLocked(p.ID, log.Slot, log.TxID)
-	var zero hash.H256
-	if log.MsgID != zero {
-		s.committed[log.MsgID] = struct{}{}
-		s.msgToTx[log.MsgID] = log.TxID
+	if !deleted {
+		s.releaseSlotLocked(p.ID, log.Slot)
+		s.advanceManagementLocked(log)
 	}
 	// Management logs are CHAIN FACTS: they must enter the publish ledger
 	// exactly like message logs, or sync never serves them and every REMOTE
-	// node's slot schedule stalls at this slot forever (the genesis
-	// setowner@1 stall — apps deployed on the birth node 404'd mesh-wide).
+	// node's slot schedule stalls at this slot forever.
 	if _, err := s.publish.Append(log); err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("scp: management publish append: %w", err)
@@ -5108,14 +4751,8 @@ func (s *SCP) handleSetFeePolicy(ctx context.Context, msg types.Message, p *type
 		}
 		split = uint8(splitVal)
 	}
-	// Update the process registry (mutable by owner) under the engine lock:
-	// the caller released s.mu before the management gate and ForEachProcess
-	// clones every record under s.mu.RLock, so an unguarded write races it.
-	s.mu.Lock()
-	p.FeePolicy = policy
-	p.FeeSplit = split
-	s.mu.Unlock()
-	// Build a log recording the change (no execution, just a registry write).
+	// The registry mutation is applied atomically by commitManagement after
+	// the slot check; this handler only validates and builds the chain fact.
 	output := []byte("ok setfeepolicy " + policy.String())
 	if policy == types.FeePolicySplit {
 		output = append(output, []byte(" "+strconv.Itoa(int(split)))...)
@@ -5167,24 +4804,18 @@ func (s *SCP) handleTopUp(ctx context.Context, msg types.Message, p *types.Proce
 	// fast and loudly, exactly as its settle would refuse it.
 	haveLedger := s.hbLedgerExists()
 	folding := haveLedger && p.ID != GenesisTokenID
+	// Affordability check only; the debit + credit are applied by
+	// commitManagement in the same locked commit (or carried in the signed
+	// settle emission in fold mode).
 	if haveLedger {
-		if folding {
-			s.mu.RLock()
-			ok := s.senderCanPayLocked(msg.From, amount)
-			s.mu.RUnlock()
-			if !ok {
-				return nil, types.ErrInsufficientSenderBalance
-			}
-		} else if !s.hbDebit(msg.From, amount) {
+		s.mu.RLock()
+		ok := s.senderCanPayLocked(msg.From, amount)
+		s.mu.RUnlock()
+		if !ok {
 			return nil, types.ErrInsufficientSenderBalance
 		}
-	} else if !s.debitWallet(msg.From, amount) {
+	} else if s.WalletBalance(msg.From) < amount {
 		return nil, types.ErrInsufficientSenderBalance
-	}
-	// Credit the process WALLET (single-ledger top-up) — in fold mode the
-	// settle log carries both sides.
-	if !folding {
-		s.creditProcWalletLocked(p, amount)
 	}
 	output := []byte("ok topup " + strconv.FormatUint(amount, 10))
 	log := &types.ExecutionLog{
@@ -5248,13 +4879,15 @@ func (s *SCP) handleTokenMint(_ context.Context, msg types.Message, p *types.Pro
 	if !ok || amount.Sign() <= 0 {
 		return nil, fmt.Errorf("token: invalid amount %q", fields[1])
 	}
-	beneficiary := hex.EncodeToString(msg.From[:])
-	s.mu.Lock()
-	newSupply, err := s.mintSupplyLocked(p.ID, beneficiary, amount)
-	s.mu.Unlock()
-	if err != nil {
-		return nil, err
+	// Read-only preview of the supply for the output; the actual mint is
+	// applied atomically by commitManagement.
+	s.mu.RLock()
+	st, hasState := s.st.State(p.ID)
+	s.mu.RUnlock()
+	if !hasState {
+		return nil, fmt.Errorf("token: no state for %q", p.ID)
 	}
+	newSupply := new(big.Int).Add(getSupply(st), amount)
 	output := []byte(fmt.Sprintf("ok mint %s HB (supply: %s)", amount.String(), newSupply.String()))
 	log := &types.ExecutionLog{
 		ProcessID:      p.ID,
@@ -5321,11 +4954,6 @@ func (s *SCP) handleSetOwner(ctx context.Context, msg types.Message, p *types.Pr
 		copy(newOwner[:], addrBytes)
 	}
 	oldOwner := p.Owner
-	// Guarded: the caller released s.mu before this gate, and the autoscaler
-	// clones every process record under s.mu.RLock.
-	s.mu.Lock()
-	p.Owner = newOwner
-	s.mu.Unlock()
 	var output []byte
 	if newOwner == (hash.H256{}) {
 		output = []byte("ok setowner nil (ownership renounced)")
@@ -5362,16 +4990,7 @@ func (s *SCP) handleSetOwner(ctx context.Context, msg types.Message, p *types.Pr
 // and a deletion log is emitted. After deletion, the process cannot receive
 // messages and its state is gone.
 func (s *SCP) handleDeleteProcess(ctx context.Context, msg types.Message, p *types.Process, signer Signer, slot uint64) (*types.ExecutionLog, error) {
-	// Remove process from registry.
-	delete(s.processes, p.ID)
-	delete(s.appliedSlot, p.ID)
-	delete(s.nextSlot, p.ID)
-	delete(s.grantMeta, p.ID)
-	delete(s.grantMsgs, p.ID)
-	delete(s.slotKeys, p.ID)
-	delete(s.inflight, p.ID)
-	// Clear state.
-	s.st.Delete(p.ID)
+	// commitManagement applies the removal atomically after the slot check.
 	output := []byte("ok delete process " + p.ID)
 	log := &types.ExecutionLog{
 		ProcessID:      msg.ProcessID,
@@ -5513,7 +5132,18 @@ func (s *SCP) executorAuthorizedLocked(p *types.Process, log *types.ExecutionLog
 	return false
 }
 
+// applyRemoteLog is the public entry point for applying a log received from
+// another node. It delegates to applyRemoteLogLocked (which holds s.mu) and
+// then fires RemoteCommitHook after the lock is released.
 func (s *SCP) applyRemoteLog(ctx context.Context, log *types.ExecutionLog, committed bool) (bool, error) {
+	applied, err := s.applyRemoteLogLocked(ctx, log, committed)
+	if err == nil && applied && s.RemoteCommitHook != nil {
+		s.RemoteCommitHook(log)
+	}
+	return applied, err
+}
+
+func (s *SCP) applyRemoteLogLocked(ctx context.Context, log *types.ExecutionLog, committed bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Dedup vs replay (SDD §9.2 sync = state from committed logs): the
@@ -6030,7 +5660,6 @@ func (s *SCP) applyRemoteSpawnLocked(log *types.ExecutionLog, committed bool) (b
 	s.chainDerived[p.ID] = struct{}{}
 	s.st.Create(p.ID, initial)
 	delete(s.registryAdopted, p.ID) // state installed: the adoption debt is paid
-	s.flushGatewayPoolPending(p.ID)
 	reg.StateRoot = s.st.StateRoot(p.ID)
 	s.chainRootDirty = true // Fix #6
 	if _, err := s.publish.Append(log); err != nil {
@@ -6407,7 +6036,6 @@ func (s *SCP) rebuildSpawnLocked(l *types.ExecutionLog) error {
 	s.chainDerived[p.ID] = struct{}{}
 	s.st.Create(p.ID, initial)
 	delete(s.registryAdopted, p.ID) // state installed: the adoption debt is paid
-	s.flushGatewayPoolPending(p.ID)
 	reg.StateRoot = s.st.StateRoot(p.ID)
 	s.chainRootDirty = true // Fix #6
 	// Settle the registration fee identically to the spawning node (5%
@@ -6680,7 +6308,6 @@ func (s *SCP) RestoreProcesses(set *types.ConvergenceSet) error {
 		s.chainDerived[id] = struct{}{}
 		delete(s.registryOnly, id)
 		s.st.Create(id, ck.State)
-		s.flushGatewayPoolPending(id)
 		// Re-derive the state root from the restored state, exactly like
 		// Restore does, so the engine's bookkeeping agrees with the state
 		// index.
@@ -6787,7 +6414,6 @@ func (s *SCP) Restore(set *types.ConvergenceSet) error {
 		// next checkpoint.
 		s.chainDerived[id] = struct{}{}
 		s.st.Create(id, ck.State)
-		s.flushGatewayPoolPending(id)
 		// Re-derive each process's state root from the restored state so the
 		// engine's root bookkeeping agrees with the state index — the same
 		// construction that produced the checkpoint root, so ChainRoot after
@@ -7139,13 +6765,6 @@ func cloneState(st map[string][]byte) map[string][]byte {
 		out[k] = append([]byte(nil), v...)
 	}
 	return out
-}
-
-// mustMarshal is a JSON marshal helper that panics on error.
-// Used internally for gateway reward state updates.
-func mustMarshal(v interface{}) []byte {
-	b, _ := json.Marshal(v)
-	return b
 }
 
 // scpLogf logs through the standard logger. It exists because several engine

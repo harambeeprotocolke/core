@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -251,18 +252,43 @@ func (a *HTTPAttester) Checkpoint(processID string) (*types.ProcessCheckpoint, e
 type HTTPError struct {
 	StatusCode int
 	Message    string
+	// route is populated for a 421 not_mother refusal: the mother list the
+	// client uses to retarget directly (never via a proxy hop).
+	route *readRefusal
 }
 
 func (e *HTTPError) Error() string { return e.Message }
 
+// readRefusal is the machine-readable 421 not_mother body (mother IDs + URLs).
+type readRefusal struct {
+	Error      string `json:"error"`
+	Message    string `json:"message"`
+	Process    string `json:"process"`
+	NodeID     string `json:"node_id"`
+	Primary    string `json:"primary"`
+	PrimaryID  string `json:"primary_id"`
+	PrimaryURL string `json:"primary_url"`
+	Mothers    []struct {
+		NodeID  string `json:"node_id"`
+		URL     string `json:"url"`
+		Primary bool   `json:"primary"`
+	} `json:"mothers"`
+	SelfID  string `json:"self"`
+	SelfURL string `json:"self_url"`
+}
+
 type HTTPReadServer struct {
 	base string
+	mu   sync.RWMutex
+	// motherURLs caches nodeID → dialable mother URL learned from a 421
+	// refusal, so subsequent reads go directly to the mother (O(1)).
+	motherURLs map[string]string
 }
 
 // NewHTTPReadServer creates an HTTP backbone client for a full node's base
 // address (e.g. "http://127.0.0.1:8080").
 func NewHTTPReadServer(base string) *HTTPReadServer {
-	return &HTTPReadServer{base: base}
+	return &HTTPReadServer{base: strings.TrimRight(base, "/"), motherURLs: map[string]string{}}
 }
 
 // Read fetches a proof-carrying read from the full node's key endpoint.
@@ -274,6 +300,10 @@ func NewHTTPReadServer(base string) *HTTPReadServer {
 //
 //	GET /api/v1/key?process=<id>&key=<key>
 //
+// Reads are mother-only. A 421 not_mother response names the process's mother
+// IDs and URLs; the client retries each mother directly (primary first),
+// adapting on failure — no server-side forwarding is involved.
+//
 // A hinted read that fails at the transport or with 404/5xx retries ONCE via
 // the query API and clears the cached hint: a stale hint (node rebooted, its
 // gossip nodeID changed) or a backbone that predates the nodeID-in-path
@@ -282,6 +312,12 @@ func (h *HTTPReadServer) Read(req ReadRequest) (*ReadResponse, error) {
 	resp, err := h.readHinted(req)
 	if err == nil {
 		return resp, nil
+	}
+	if resp, handled := h.rerouteFromRefusal(req, err); handled {
+		if resp != nil {
+			return resp, nil
+		}
+		return nil, err
 	}
 	if req.NodeID == "" {
 		return nil, err // no hint involved — nothing to fall back from
@@ -294,29 +330,163 @@ func (h *HTTPReadServer) Read(req ReadRequest) (*ReadResponse, error) {
 		// Transport-level error: still worth one query-form retry.
 	}
 	req.NodeID = "" // drop the poisoned hint, retry the universal form
-	return h.readHinted(req)
+	resp, retryErr := h.readHinted(req)
+	if retryErr == nil {
+		return resp, nil
+	}
+	if resp, handled := h.rerouteFromRefusal(req, retryErr); handled {
+		if resp != nil {
+			return resp, nil
+		}
+		return nil, retryErr
+	}
+	return nil, retryErr
+}
+
+// rerouteFromRefusal follows a 421 not_mother route directly to the named
+// mothers. handled reports whether err was a routing refusal; resp is non-nil
+// only when a mother answered successfully.
+func (h *HTTPReadServer) rerouteFromRefusal(req ReadRequest, err error) (*ReadResponse, bool) {
+	var he *HTTPError
+	if !errors.As(err, &he) || he.StatusCode != http.StatusMisdirectedRequest || he.route == nil {
+		return nil, false
+	}
+	resp, rerr := h.readFromMothers(req, he.route)
+	if rerr == nil {
+		return resp, true
+	}
+	return nil, true
+}
+
+// readFromMothers tries the mothers named in a 421 response in the order
+// primary first, then the remaining replicas. It dials each mother's own URL
+// directly; a transport failure or 5xx moves on to the next mother.
+func (h *HTTPReadServer) readFromMothers(req ReadRequest, route *readRefusal) (*ReadResponse, error) {
+	if route == nil {
+		return nil, errors.New("lite: empty mother route")
+	}
+	type target struct{ id, url string }
+	var targets []target
+	seen := map[string]bool{}
+	add := func(id, rawURL string) {
+		u := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+		if u == "" {
+			return
+		}
+		if u == h.base {
+			return // already tried the refusing node
+		}
+		key := u
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		targets = append(targets, target{id: id, url: u})
+	}
+	if route.PrimaryURL != "" {
+		add(route.PrimaryID, route.PrimaryURL)
+	}
+	for _, m := range route.Mothers {
+		add(m.NodeID, m.URL)
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("lite: 421 not_mother for %s carried no dialable mother URL", req.Process)
+	}
+	var lastErr error
+	for _, t := range targets {
+		resp, err := h.fetchAt(t.url, req)
+		if err == nil {
+			if t.id != "" {
+				h.rememberMotherURL(t.id, t.url)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		// A clean 4xx (e.g. unknown key) is authoritative; 421/transport/5xx
+		// mean this mother cannot serve and the next one should be tried.
+		var he *HTTPError
+		if errors.As(err, &he) && he.StatusCode < 500 && he.StatusCode != http.StatusMisdirectedRequest {
+			return nil, err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("lite: no mother reachable for %s", req.Process)
+	}
+	return nil, lastErr
+}
+
+func (h *HTTPReadServer) rememberMotherURL(nodeID, rawURL string) {
+	if nodeID == "" || rawURL == "" {
+		return
+	}
+	u := strings.TrimRight(rawURL, "/")
+	h.mu.Lock()
+	if h.motherURLs == nil {
+		h.motherURLs = map[string]string{}
+	}
+	h.motherURLs[nodeID] = u
+	h.mu.Unlock()
+}
+
+func (h *HTTPReadServer) motherURL(nodeID string) string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.motherURLs[nodeID]
 }
 
 // readHinted issues ONE backbone request in whichever form req.NodeID picks.
 func (h *HTTPReadServer) readHinted(req ReadRequest) (*ReadResponse, error) {
-	var url string
 	if req.NodeID != "" {
-		// NodeID-in-path: O(1) routing to the correct mother.
-		url = h.base + "/" + req.NodeID + "/" + req.Process + "/state/" + req.Key
-	} else {
-		// Fallback: query-parameter API.
-		url = h.base + "/api/v1/key?process=" + req.Process + "&key=" + req.Key
+		// A previously-learned direct mother URL avoids re-asking a
+		// non-mother for routing on every read.
+		if u := h.motherURL(req.NodeID); u != "" {
+			resp, err := h.fetchAt(u, req)
+			if err == nil {
+				return resp, nil
+			}
+			var he *HTTPError
+			if errors.As(err, &he) && he.StatusCode == http.StatusMisdirectedRequest && he.route != nil {
+				return nil, err
+			}
+			// Fall through to the backbone path; a stale cached URL must not
+			// wedge the client.
+		}
+		// NodeID-in-path: ask the backbone to route to the hinted mother.
+		return h.fetchURL(h.base+"/"+req.NodeID+"/"+req.Process+"/state/"+req.Key, req)
 	}
+	// Fallback: query-parameter API.
+	return h.fetchAt(h.base, req)
+}
+
+// fetchAt reads a single value from a node base URL using the universal
+// query-parameter API (a mother serves it locally).
+func (h *HTTPReadServer) fetchAt(base string, req ReadRequest) (*ReadResponse, error) {
+	return h.fetchURL(strings.TrimRight(base, "/")+"/api/v1/key?process="+url.QueryEscape(req.Process)+"&key="+url.QueryEscape(req.Key), req)
+}
+
+// fetchURL performs one GET and decodes the value or a 421 mother route.
+func (h *HTTPReadServer) fetchURL(rawURL string, req ReadRequest) (*ReadResponse, error) {
 	// Mesh dial: centralized client (dev self-signed / prod verify).
 	client := netcfg.NewNetClient()
 	client.Timeout = 10 * time.Second
-	resp, err := client.Get(url)
+	resp, err := client.Get(rawURL)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("lite: backbone read %s: status %d", req.Key, resp.StatusCode)}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		he := &HTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("lite: backbone read %s: status %d", req.Key, resp.StatusCode)}
+		if resp.StatusCode == http.StatusMisdirectedRequest {
+			var route readRefusal
+			if json.Unmarshal(body, &route) == nil && route.Error == "not_mother" {
+				he.route = &route
+				if route.Message != "" {
+					he.Message = route.Message
+				}
+			}
+		}
+		return nil, he
 	}
 	var out struct {
 		Key    string    `json:"key"`

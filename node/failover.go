@@ -206,6 +206,12 @@ func (n *Node) ReconcileFromRegistry(nodes []network.NodeInfo) {
 							}
 							n.rememberAdoptedMembershipEpoch(pr.ID, pr.Epoch)
 							n.BumpProcessEpoch(pr.ID) // re-advertise the healed set
+							// A node promoted to mother from the registry holds no
+							// process state yet: pull the committed stream from its
+							// primary (the same catch-up a mother-notify triggers).
+							if n.Engine.AppliedSlot(pr.ID) == 0 {
+								go n.pullProcessLogs(pr.ID)
+							}
 							adopted++
 							log.Printf("node %s: registry reconcile adopted mothers %v (target %d) for %s @ epoch %d", n.ID, pr.Mothers, target, pr.ID, pr.Epoch)
 						}
@@ -234,6 +240,9 @@ func (n *Node) ReconcileFromRegistry(nodes []network.NodeInfo) {
 				n.updateProcessMembership(p2)
 			}
 			n.BumpProcessEpoch(pr.ID) // re-advertise the adopted primary
+			if n.Engine.AppliedSlot(pr.ID) == 0 {
+				go n.pullProcessLogs(pr.ID)
+			}
 			adopted++
 			log.Printf("node %s: registry reconcile adopted primary %s for %s @ epoch %d", n.ID, pr.Primary, pr.ID, pr.Epoch)
 		}

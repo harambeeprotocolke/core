@@ -139,15 +139,25 @@ var BondMinimum = mustTokens(100_000)
 // 10,000 HB = 1e22 base units (beyond uint64, hence big.Int).
 var GatewayStakeMinimum = mustTokens(10_000)
 
+// NormalStakeMinimum is the smallest bond a NORMAL staker (a phone that only
+// stakes for vault rewards and does not serve as a read gateway) must hold.
+//
+// It is lower than GatewayStakeMinimum (10,000 HB) on purpose: a normal
+// staker owes no read service and locks less capital. It is still a real
+// vault bond, slashable and locked for StakePeriodSlots.
+//
+// 1,000 HB = 1e21 base units.
+var NormalStakeMinimum = mustTokens(1_000)
+
 // bondFloor is the smallest amount the vault will store as a bond: the lower
-// of the two policy floors. In production that is GatewayStakeMinimum (10,000
-// HB); when a test fixture lowers BondMinimum below it (see main_test.go), the
-// fixture floor wins, so mechanics tests keep their tiny amounts.
+// of the normal and gateway policy floors. Mother candidacy still asks
+// BondMinimum (100,000 HB) separately; the vault merely ACCEPTS a smaller
+// normal-staker or gateway bond.
 func bondFloor() *big.Int {
-	if GatewayStakeMinimum.Cmp(BondMinimum) < 0 {
-		return GatewayStakeMinimum
+	if NormalStakeMinimum.Cmp(GatewayStakeMinimum) < 0 {
+		return NormalStakeMinimum
 	}
-	return BondMinimum
+	return GatewayStakeMinimum
 }
 
 // mustTokens converts a whole-token count to base units (18 decimals). Used
@@ -266,18 +276,6 @@ type svPlan struct {
 	writes  []string
 	output  string
 	payouts []svPayout // one outgoing hb transfer per entry
-	notices []svNotice // one outgoing gateway bond notice per entry
-}
-
-// svNotice tells the gateway registry this address's NEW bond total after an
-// action that moved it. Gateway rewards scale with stake, and the gateway
-// module is sandboxed to its own process state — it cannot read `bond:<addr>`
-// here — so the vault (which owns that key) is the only trustworthy source.
-// The notice is emitted as an inter-process message; the module accepts it
-// only from `stakevault`, so the number cannot be forged by a wallet.
-type svNotice struct {
-	addr string
-	bond *big.Int // post-action bond total, exact base units
 }
 
 // svPayout is one hb transfer the plan authorises. A slash pays TWO recipients
@@ -424,8 +422,7 @@ func svBuild(msg types.Message, view *state.Working, slot uint64) (*svPlan, erro
 		writes = append(writes, bondKey(addr), balKey, untilKey, totalKey)
 		return &svPlan{
 			diff: diff, reads: reads, writes: writes,
-			notices: []svNotice{{addr: addr, bond: total}},
-			output:  fmt.Sprintf("ok bond %s (bonded: %s, unlocks at slot %d)", amount.String(), total.String(), mature),
+			output: fmt.Sprintf("ok bond %s (bonded: %s, unlocks at slot %d)", amount.String(), total.String(), mature),
 		}, nil
 
 	case "withdraw":
@@ -450,11 +447,9 @@ func svBuild(msg types.Message, view *state.Working, slot uint64) (*svPlan, erro
 		diff[bondKey(addr)] = svAmt(new(big.Int).Sub(bond, amount))
 		diff[totalKey] = svAmt(new(big.Int).Sub(svBig(view, totalKey), amount))
 		writes = append(writes, bondKey(addr), untilKey, totalKey)
-		remaining := new(big.Int).Sub(bond, amount)
 		return &svPlan{
 			diff: diff, reads: reads, writes: writes,
 			payouts: []svPayout{{to: addr, amt: amount}},
-			notices: []svNotice{{addr: addr, bond: remaining}},
 			output:  fmt.Sprintf("ok withdraw %s (returned at slot %d)", amount.String(), slot),
 		}, nil
 
@@ -495,7 +490,6 @@ func svBuild(msg types.Message, view *state.Working, slot uint64) (*svPlan, erro
 		return &svPlan{
 			diff: diff, reads: reads, writes: writes,
 			payouts: []svPayout{{to: addr, amt: new(big.Int).Sub(amount, penalty)}},
-			notices: []svNotice{{addr: addr, bond: new(big.Int).Sub(bond, amount)}},
 			output:  fmt.Sprintf("ok withdraw-early %s (returned %s, penalty %s to active stakers)", amount.String(), new(big.Int).Sub(amount, penalty).String(), penalty.String()),
 		}, nil
 
@@ -513,6 +507,50 @@ func svBuild(msg types.Message, view *state.Working, slot uint64) (*svPlan, erro
 			diff: diff, reads: reads, writes: writes,
 			payouts: []svPayout{{to: addr, amt: reward}},
 			output:  fmt.Sprintf("ok claim %s", reward.String()),
+		}, nil
+
+	case "stake-rewards":
+		// Re-stake accrued rewards into the bond, extending the lock.
+		// Defaults to the full accrued reward; an optional amount re-stakes
+		// part of it. No payout: the money stays in the vault.
+		amount := svAccSettled(addr, view)
+		if len(fields) == 2 {
+			a, ok := parseTokenAmount(fields[1])
+			if !ok {
+				return nil, fmt.Errorf("stakevault: invalid amount %q", fields[1])
+			}
+			amount = a
+		} else if len(fields) != 1 {
+			return nil, fmt.Errorf("stakevault: stake-rewards takes [<amount>]")
+		}
+		reward := svAccSettled(addr, view)
+		if amount.Sign() <= 0 {
+			return nil, fmt.Errorf("stakevault: amount must be positive")
+		}
+		if reward.Cmp(amount) < 0 {
+			return nil, fmt.Errorf("stakevault: amount exceeds accrued reward (have %s, need %s)", reward.String(), amount.String())
+		}
+		untilKey := "until:" + addr
+		totalKey := "total"
+		reads = append(reads, untilKey, totalKey)
+		newReward := new(big.Int).Sub(reward, amount)
+		newBond := new(big.Int).Add(bond, amount)
+		mature := slot + StakePeriodSlots
+		if slot > math.MaxUint64-StakePeriodSlots {
+			mature = math.MaxUint64
+		}
+		if cur := svUint(view, untilKey); cur > mature {
+			mature = cur
+		}
+		diff["reward:"+addr] = svAmt(newReward)
+		diff[bondKey(addr)] = svAmt(newBond)
+		diff[untilKey] = []byte(strconv.FormatUint(mature, 10))
+		diff[totalKey] = svAmt(new(big.Int).Add(svBig(view, totalKey), amount))
+		writes = append(writes, bondKey(addr), untilKey, totalKey)
+		// reward: already in writes via settle base; ensure present
+		return &svPlan{
+			diff: diff, reads: reads, writes: writes,
+			output: fmt.Sprintf("ok stake-rewards %s (bonded: %s, unlocks at slot %d)", amount.String(), newBond.String(), mature),
 		}, nil
 
 	case "pause":
@@ -713,7 +751,6 @@ func svBuildSlash(data []byte, view *state.Working) (*svPlan, error) {
 		reads:   []string{holderBondKey, totalKey, "acc", rewardKey, accsKey, bondKey(challenger), idKey},
 		writes:  []string{rewardKey, accsKey, holderBondKey, totalKey, idKey},
 		payouts: payouts,
-		notices: []svNotice{{addr: holder, bond: new(big.Int).Sub(bond, slashed)}},
 		output: fmt.Sprintf("ok slash %s of %s (challenger %s, read pool %s)",
 			slashed.String(), holder, chal.String(), pool.String()),
 	}, nil
@@ -785,22 +822,6 @@ func (sv *StakeVault) EmitMessages(ctx context.Context, msg types.Message, view 
 			Sync:   false,
 		})
 	}
-	// A bond that moved is reported to the gateway registry, which weights
-	// reward epochs by stake. The number comes from the PLAN (post-action
-	// total), never recomputed here, so the registry and the vault cannot
-	// disagree. Delivery is best effort: when no gateway process exists the
-	// dispatcher skips the notice, and the registry falls back to 1x.
-	for _, n := range plan.notices {
-		if n.bond == nil || n.bond.Sign() < 0 {
-			continue
-		}
-		out = append(out, types.OutgoingMessage{
-			Target: "gateway",
-			Action: "bond-notice",
-			Data:   []byte(fmt.Sprintf("%s %s", n.addr, n.bond.String())),
-			Sync:   false,
-		})
-	}
 	return out, nil
 }
 
@@ -849,6 +870,16 @@ func (sv *StakeVault) ValidateMessage(msg types.Message) error {
 	case "claim":
 		if len(fields) != 1 {
 			return fmt.Errorf("stakevault: claim takes no arguments")
+		}
+	case "stake-rewards":
+		if len(fields) == 1 {
+			// ok
+		} else if len(fields) == 2 {
+			if _, ok := parseTokenAmount(fields[1]); !ok {
+				return fmt.Errorf("stakevault: invalid amount %q", fields[1])
+			}
+		} else {
+			return fmt.Errorf("stakevault: stake-rewards takes [<amount>]")
 		}
 	case "pause", "unpause":
 		if len(fields) != 1 {
@@ -904,6 +935,9 @@ func (sv *StakeVault) Declare(msg types.Message) []string {
 	case "claim":
 		// settle writes reward: and accs:, and the payout zeroes reward:.
 		return []string{"reward:" + addr, "accs:" + addr}
+	case "stake-rewards":
+		// settle writes reward: and accs:; stake-rewards moves reward to bond.
+		return []string{bondKey(addr), "reward:" + addr, "accs:" + addr, "until:" + addr, "total"}
 	case "pause", "unpause":
 		// settle writes reward: and accs: for every user action; the pause
 		// marker is the only key this action owns.

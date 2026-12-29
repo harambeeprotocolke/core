@@ -665,6 +665,51 @@ func (n *Node) tryBatchDrain(ctx context.Context, processID string) bool {
 		msgs[i], fees[i] = e.Msg, e.Fee
 	}
 
+	// Write-batch balance pre-check: compute the actual liability under the
+	// process's FeePolicy and check each real payer wallet. OwnerPays checks
+	// the process wallet; SenderPays checks each sender; Split checks the
+	// process share and each sender's complement. The read reserve floor
+	// protects reads, not commit fees, and is deliberately NOT applied here.
+	if proc, ok := n.Engine.GetProcess(processID); ok {
+		if _, known := n.Engine.ProcessWalletCanPay(processID, 0); known {
+			ownerNeed := new(big.Int)
+			senderNeed := map[hash.H256]*big.Int{}
+			for i, msg := range msgs {
+				fee := fees[i]
+				switch proc.FeePolicy {
+				case types.FeePolicySenderPays:
+					if senderNeed[msg.From] == nil {
+						senderNeed[msg.From] = new(big.Int)
+					}
+					senderNeed[msg.From].Add(senderNeed[msg.From], new(big.Int).SetUint64(fee))
+				case types.FeePolicySplit:
+					ownerShare := fee * uint64(proc.FeeSplit) / 100
+					ownerNeed.Add(ownerNeed, new(big.Int).SetUint64(ownerShare))
+					if senderNeed[msg.From] == nil {
+						senderNeed[msg.From] = new(big.Int)
+					}
+					senderNeed[msg.From].Add(senderNeed[msg.From], new(big.Int).SetUint64(fee-ownerShare))
+				default: // OwnerPays
+					ownerNeed.Add(ownerNeed, new(big.Int).SetUint64(fee))
+				}
+			}
+			if ownerNeed.Sign() > 0 {
+				if okPay, known := n.Engine.ProcessWalletCanPay(processID, ownerNeed.Uint64()); known && !okPay {
+					log.Printf("node %s: batch %s: process wallet cannot cover owner share %s — requeue", n.ID, processID, ownerNeed.String())
+					bail()
+					return false
+				}
+			}
+			for sender, need := range senderNeed {
+				if n.Engine.HBBalance(sender).Cmp(need) < 0 {
+					log.Printf("node %s: batch %s: sender %x cannot cover %s — requeue", n.ID, processID, sender[:8], need.String())
+					bail()
+					return false
+				}
+			}
+		}
+	}
+
 	// Engine-managed messages have NO VM action (settles, bills, topups,
 	// owner commands — scp.IsEngineManaged): SendMessageAtSlot, the batch's
 	// commit entry, executes straight through the target's VM and would
